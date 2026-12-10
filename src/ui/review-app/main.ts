@@ -1,0 +1,2005 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostFonts,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { z } from "zod";
+import {
+  detectLanguageFamily,
+  escapeHtml,
+  highlightCodeLine,
+  pathToFileUri,
+} from "./highlight.js";
+
+interface WorkspaceSummary
+{
+  workspaceId: string;
+  workspacePath: string;
+  updatedAt: number;
+  pendingCount: number;
+  reviewedCount: number;
+  acceptedCount: number;
+  commentCount: number;
+  batchCount: number;
+}
+
+interface WorkspaceFileSummary
+{
+  relPath: string;
+  absPath: string;
+  status: "pending" | "accepted" | "reverted";
+  reviewed: boolean;
+  created: boolean;
+  source?: "fast" | "native" | "mixed";
+  externallyModified: boolean;
+  deletedOnDisk: boolean;
+  addedLines: number;
+  deletedLines: number;
+  editCount: number;
+  lastTouchedAt: number;
+  commentCount: number;
+}
+
+interface BatchSummary
+{
+  batchId: string;
+  timestamp: number;
+  summary: string;
+  verifyStatus?: string;
+  conversationId?: string;
+  conversationTitle?: string;
+  fileCount: number;
+  files: Array<{
+    relPath: string;
+    absPath: string;
+    created: boolean;
+    hunkCount: number;
+    lineDelta: number;
+  }>;
+}
+
+interface ConversationFileSummary
+{
+  relPath: string;
+  absPath: string;
+  status: "pending" | "accepted" | "reverted";
+  reviewed: boolean;
+  created: boolean;
+  source?: "fast" | "native" | "mixed";
+  externallyModified: boolean;
+  deletedOnDisk: boolean;
+  isLiveLatest: boolean;
+  addedLines: number;
+  deletedLines: number;
+  editCount: number;
+  lastTouchedAt: number;
+  commentCount: number;
+}
+
+interface ConversationSummary
+{
+  conversationId: string;
+  title: string;
+  startedAt: number;
+  updatedAt: number;
+  batchCount: number;
+  batchIds: string[];
+  fileCount: number;
+  pendingCount: number;
+  reviewedCount: number;
+  files: ConversationFileSummary[];
+}
+
+interface ReviewComment
+{
+  id: string;
+  relPath: string;
+  side: "new" | "old" | "file";
+  line: number | null;
+  endLine: number | null;
+  snippet: string;
+  body: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface WorkspaceStateView
+{
+  workspaceId: string;
+  workspacePath: string;
+  updatedAt: number;
+  files: WorkspaceFileSummary[];
+  conversations: ConversationSummary[];
+  batches: BatchSummary[];
+  comments: ReviewComment[];
+}
+
+interface DiffLine
+{
+  type: "context" | "add" | "del";
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
+interface DiffHunk
+{
+  index: number;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  header: string;
+  lines: DiffLine[];
+}
+
+interface FileDiffResult
+{
+  workspaceId: string;
+  workspacePath: string;
+  relPath: string;
+  absPath: string;
+  mode: "conversation" | "cumulative" | "batch";
+  batchId?: string;
+  conversationId?: string;
+  isLiveLatest?: boolean;
+  status: "pending" | "accepted" | "reverted";
+  reviewed: boolean;
+  created: boolean;
+  deletedOnDisk: boolean;
+  externallyModified: boolean;
+  isBinary: boolean;
+  unchanged: boolean;
+  truncated: boolean;
+  addedLines: number;
+  deletedLines: number;
+  oldTotalLines: number;
+  newTotalLines: number;
+  hunks: DiffHunk[];
+  comments: ReviewComment[];
+}
+
+interface CommentDraft
+{
+  id?: string;
+  relPath: string;
+  side: "new" | "old" | "file";
+  line: number | null;
+  snippet: string;
+  body: string;
+}
+
+interface UiState
+{
+  mode: "mcp-app" | "sidecar";
+  connected: boolean;
+  loading: boolean;
+  canSendMessage: boolean;
+  canUpdateContext: boolean;
+  canOpenOriginal: boolean;
+  workspaces: WorkspaceSummary[];
+  activeWorkspaceId: string | null;
+  workspaceState: WorkspaceStateView | null;
+  viewMode: "conversation" | "cumulative" | "batch";
+  activeConversationId: string | null;
+  activeBatchId: string | null;
+  fileFilter: "pending" | "all" | "resolved";
+  filePaneCollapsed: boolean;
+  selectedRelPath: string | null;
+  diffLayout: "unified" | "split";
+  activeDiff: FileDiffResult | null;
+  diffLoading: boolean;
+  toast: { kind: "info" | "ok" | "warn" | "err"; text: string } | null;
+  pendingRevertConflict: { relPath: string; message: string } | null;
+  armedAction: string | null; // Two-click safety confirmation key
+  commentDraft: CommentDraft | null;
+  trayExpanded: boolean;
+}
+
+const isSidecarMode =
+  (window as unknown as { __AGY_REVIEW_MODE__?: string }).__AGY_REVIEW_MODE__ === "sidecar";
+
+const state: UiState = {
+  mode: isSidecarMode ? "sidecar" : "mcp-app",
+  connected: false,
+  loading: true,
+  canSendMessage: false,
+  canUpdateContext: false,
+  canOpenOriginal: !isSidecarMode,
+  workspaces: [],
+  activeWorkspaceId: null,
+  workspaceState: null,
+  viewMode: "conversation",
+  activeConversationId: null,
+  activeBatchId: null,
+  fileFilter: "pending",
+  filePaneCollapsed: false,
+  selectedRelPath: null,
+  diffLayout: "unified",
+  activeDiff: null,
+  diffLoading: false,
+  toast: null,
+  pendingRevertConflict: null,
+  armedAction: null,
+  commentDraft: null,
+  trayExpanded: false,
+};
+
+let armedTimer: number | null = null;
+let toastTimer: number | null = null;
+let postBindRecheckTimer: number | null = null;
+let sidecarPollTimer: number | null = null;
+
+const app = isSidecarMode
+  ? null
+  : new App({ name: "agy-fast-review", version: "0.3.4" }, {});
+
+function setToast(kind: "info" | "ok" | "warn" | "err", text: string, durationMs = 4000): void
+{
+  state.toast = { kind, text };
+  if (toastTimer !== null)
+  {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (durationMs > 0)
+  {
+    toastTimer = window.setTimeout(() =>
+    {
+      state.toast = null;
+      render();
+    }, durationMs);
+  }
+  render();
+}
+
+function armAction(key: string): void
+{
+  state.armedAction = key;
+  if (armedTimer !== null)
+  {
+    window.clearTimeout(armedTimer);
+  }
+  armedTimer = window.setTimeout(() =>
+  {
+    if (state.armedAction === key)
+    {
+      state.armedAction = null;
+      render();
+    }
+  }, 3800);
+  render();
+}
+
+function clearArmedAction(): void
+{
+  state.armedAction = null;
+  if (armedTimer !== null)
+  {
+    window.clearTimeout(armedTimer);
+    armedTimer = null;
+  }
+}
+
+function applyThemeContext(ctx: ReturnType<App["getHostContext"]>): void
+{
+  if (!ctx) return;
+  if (ctx.theme)
+  {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.setAttribute("data-theme", ctx.theme);
+  }
+  if (ctx.styles?.variables)
+  {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+  if (ctx.styles?.css?.fonts)
+  {
+    applyHostFonts(ctx.styles.css.fonts);
+  }
+}
+
+async function callServer<T>(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<T | null>
+{
+  if (isSidecarMode)
+  {
+    try
+    {
+      const resp = await fetch("/api/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: name, args }),
+      });
+      const json = (await resp.json()) as Record<string, unknown>;
+      if (!resp.ok || typeof json.error === "string")
+      {
+        setToast("err", typeof json.error === "string" ? json.error : `RPC ${name} failed`);
+        return null;
+      }
+      return json as T;
+    }
+    catch (err)
+    {
+      setToast("err", `${name}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  try
+  {
+    const res = await app!.callServerTool({ name, arguments: args });
+    if (res.isError)
+    {
+      const errText =
+        res.content?.find((c): c is { type: "text"; text: string } => c.type === "text")?.text ??
+        `Tool ${name} failed`;
+      setToast("err", errText);
+      return null;
+    }
+    if (res.structuredContent && typeof res.structuredContent === "object")
+    {
+      return res.structuredContent as T;
+    }
+    const textBlock = res.content?.find(
+      (c): c is { type: "text"; text: string } => c.type === "text",
+    );
+    if (textBlock?.text)
+    {
+      try
+      {
+        return JSON.parse(textBlock.text) as T;
+      }
+      catch
+      {
+        return null;
+      }
+    }
+    return null;
+  }
+  catch (err)
+  {
+    setToast("err", `${name}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+function shortWorkspaceName(wsPath: string): string
+{
+  const norm = wsPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parts = norm.split("/");
+  return parts[parts.length - 1] || norm;
+}
+
+function formatTimeShort(ts: number): string
+{
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function splitRelPath(relPath: string): { base: string; dir: string }
+{
+  const idx = relPath.lastIndexOf("/");
+  if (idx < 0) return { base: relPath, dir: "" };
+  return { base: relPath.slice(idx + 1), dir: relPath.slice(0, idx) };
+}
+
+function getActiveConversation(): ConversationSummary | null
+{
+  const ws = state.workspaceState;
+  if (!ws || !ws.conversations || ws.conversations.length === 0) return null;
+  return (
+    ws.conversations.find((c) => c.conversationId === state.activeConversationId) ??
+    ws.conversations[0] ??
+    null
+  );
+}
+
+function getVisibleFiles(): Array<{
+  relPath: string;
+  absPath: string;
+  status: "pending" | "accepted" | "reverted";
+  reviewed: boolean;
+  created: boolean;
+  source?: "fast" | "native" | "mixed";
+  externallyModified: boolean;
+  deletedOnDisk: boolean;
+  addedLines: number;
+  deletedLines: number;
+  commentCount: number;
+  editCount?: number;
+  lineDelta?: number;
+}>
+{
+  const ws = state.workspaceState;
+  if (!ws) return [];
+
+  if (state.viewMode === "conversation")
+  {
+    const conv = getActiveConversation();
+    if (!conv) return [];
+    return conv.files.filter((f) =>
+    {
+      if (state.fileFilter === "pending") return f.status === "pending";
+      if (state.fileFilter === "resolved") return f.status !== "pending";
+      return true;
+    });
+  }
+
+  if (state.viewMode === "batch")
+  {
+    const batch = ws.batches.find((b) => b.batchId === state.activeBatchId) ?? ws.batches[0];
+    if (!batch) return [];
+    const fileMap = new Map(ws.files.map((f) => [f.relPath, f]));
+    return batch.files.map((bf) =>
+    {
+      const tracked = fileMap.get(bf.relPath);
+      return {
+        relPath: bf.relPath,
+        absPath: bf.absPath,
+        status: tracked?.status ?? "accepted",
+        reviewed: tracked?.reviewed ?? false,
+        created: bf.created,
+        externallyModified: tracked?.externallyModified ?? false,
+        deletedOnDisk: tracked?.deletedOnDisk ?? false,
+        addedLines: bf.lineDelta > 0 ? bf.lineDelta : 0,
+        deletedLines: bf.lineDelta < 0 ? -bf.lineDelta : 0,
+        commentCount: tracked?.commentCount ?? 0,
+        lineDelta: bf.lineDelta,
+      };
+    });
+  }
+
+  return ws.files.filter((f) =>
+  {
+    if (state.fileFilter === "pending") return f.status === "pending";
+    if (state.fileFilter === "resolved") return f.status !== "pending";
+    return true;
+  });
+}
+
+async function loadWorkspaces(
+  preferredWorkspaceId?: string,
+  preferredRelPath?: string,
+  preferredConversationId?: string,
+): Promise<void>
+{
+  state.loading = true;
+  render();
+
+  const data = await callServer<{ workspaces: WorkspaceSummary[] }>("review_list_workspaces");
+  state.workspaces = data?.workspaces ?? [];
+  state.loading = false;
+
+  let nextWsId = preferredWorkspaceId ?? state.activeWorkspaceId;
+  if (!nextWsId || !state.workspaces.some((w) => w.workspaceId === nextWsId))
+  {
+    nextWsId = state.workspaces[0]?.workspaceId ?? null;
+  }
+  state.activeWorkspaceId = nextWsId;
+
+  if (nextWsId)
+  {
+    await loadWorkspaceState(nextWsId, preferredRelPath, preferredConversationId);
+  }
+  else
+  {
+    state.workspaceState = null;
+    state.selectedRelPath = null;
+    state.activeDiff = null;
+    render();
+  }
+}
+
+async function loadWorkspaceState(
+  workspaceId: string,
+  preferredRelPath?: string,
+  preferredConversationId?: string,
+): Promise<void>
+{
+  const data = await callServer<{ state: WorkspaceStateView | null }>("review_get_state", {
+    workspaceId,
+  });
+  state.workspaceState = data?.state ?? null;
+  state.pendingRevertConflict = null;
+
+  if (!state.workspaceState)
+  {
+    state.selectedRelPath = null;
+    state.activeDiff = null;
+    render();
+    return;
+  }
+
+  // Keep workspace summary counts fresh in dropdown.
+  const pendingCount = state.workspaceState.files.filter((f) => f.status === "pending").length;
+  const idx = state.workspaces.findIndex((w) => w.workspaceId === workspaceId);
+  if (idx >= 0)
+  {
+    state.workspaces[idx]!.pendingCount = pendingCount;
+    state.workspaces[idx]!.commentCount = state.workspaceState.comments.length;
+  }
+
+  const convList = state.workspaceState.conversations ?? [];
+  let nextConvId = preferredConversationId ?? state.activeConversationId;
+  if (!nextConvId || !convList.some((c) => c.conversationId === nextConvId))
+  {
+    nextConvId = convList[0]?.conversationId ?? null;
+  }
+  state.activeConversationId = nextConvId;
+
+  // Auto-switch filter if pending is empty in current scope but resolved files exist.
+  const activeScopeFiles =
+    state.viewMode === "conversation"
+      ? (getActiveConversation()?.files ?? [])
+      : state.workspaceState.files;
+  const activeScopePending = activeScopeFiles.filter((f) => f.status === "pending").length;
+  if (state.fileFilter === "pending" && activeScopePending === 0 && activeScopeFiles.length > 0)
+  {
+    state.fileFilter = "all";
+  }
+
+  if (
+    !state.activeBatchId ||
+    !state.workspaceState.batches.some((b) => b.batchId === state.activeBatchId)
+  )
+  {
+    state.activeBatchId = state.workspaceState.batches[0]?.batchId ?? null;
+  }
+
+  const visible = getVisibleFiles();
+  let nextRel = preferredRelPath ?? state.selectedRelPath;
+  if (!nextRel || !visible.some((f) => f.relPath === nextRel))
+  {
+    nextRel = visible[0]?.relPath ?? null;
+  }
+  state.selectedRelPath = nextRel;
+
+  render();
+  if (nextRel)
+  {
+    await loadSelectedDiff();
+  }
+  else
+  {
+    state.activeDiff = null;
+    render();
+  }
+}
+
+async function loadSelectedDiff(): Promise<void>
+{
+  if (!state.activeWorkspaceId || !state.selectedRelPath)
+  {
+    state.activeDiff = null;
+    render();
+    return;
+  }
+
+  state.diffLoading = true;
+  render();
+
+  const args: Record<string, unknown> = {
+    workspaceId: state.activeWorkspaceId,
+    relPath: state.selectedRelPath,
+    mode: state.viewMode,
+    contextLines: 3,
+  };
+  if (state.viewMode === "batch" && state.activeBatchId)
+  {
+    args.batchId = state.activeBatchId;
+  }
+  else if (state.viewMode === "conversation" && state.activeConversationId)
+  {
+    args.conversationId = state.activeConversationId;
+  }
+
+  const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", args);
+  state.activeDiff = data?.diff ?? null;
+  state.diffLoading = false;
+  render();
+}
+
+async function openOriginalFile(absPath: string): Promise<void>
+{
+  if (!app)
+  {
+    setToast("info", `文件路径：${absPath}`);
+    return;
+  }
+  const uri = pathToFileUri(absPath);
+  try
+  {
+    const res = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+    if (res?.isError)
+    {
+      setToast("warn", "当前视图无法打开原文件标签页（全局视图无侧边栏）。");
+    }
+  }
+  catch
+  {
+    setToast("warn", "当前宿主环境不支持 toggle-aux-pane 打开原文件。");
+  }
+}
+
+async function handleToggleReviewed(relPath: string, reviewed: boolean): Promise<void>
+{
+  if (!state.activeWorkspaceId) return;
+  const res = await callServer<{ ok: boolean }>("review_set_reviewed", {
+    workspaceId: state.activeWorkspaceId,
+    relPath,
+    reviewed,
+  });
+  if (res?.ok)
+  {
+    await loadWorkspaceState(state.activeWorkspaceId, state.selectedRelPath ?? undefined);
+  }
+}
+
+async function handleAccept(relPaths?: string[]): Promise<void>
+{
+  if (!state.activeWorkspaceId) return;
+  const res = await callServer<{ ok: boolean; acceptedCount: number }>("review_accept", {
+    workspaceId: state.activeWorkspaceId,
+    ...(relPaths ? { relPaths } : {}),
+  });
+  if (res?.ok)
+  {
+    setToast("ok", `已确认 ${res.acceptedCount} 个文件，基线已推进。`);
+    await loadWorkspaces(state.activeWorkspaceId);
+  }
+}
+
+async function handleRevertFile(relPath: string, force = false): Promise<void>
+{
+  if (!state.activeWorkspaceId) return;
+  clearArmedAction();
+  const res = await callServer<{
+    ok: boolean;
+    conflict?: boolean;
+    message: string;
+  }>("review_revert_file", {
+    workspaceId: state.activeWorkspaceId,
+    relPath,
+    force,
+  });
+  if (!res) return;
+  if (res.conflict)
+  {
+    state.pendingRevertConflict = { relPath, message: res.message };
+    render();
+    return;
+  }
+  if (res.ok)
+  {
+    state.pendingRevertConflict = null;
+    setToast("ok", res.message);
+    await loadWorkspaces(state.activeWorkspaceId);
+  }
+  else
+  {
+    setToast("err", res.message);
+  }
+}
+
+async function handleRevertHunk(hunkIndex: number, expectedHeader: string): Promise<void>
+{
+  if (!state.activeWorkspaceId || !state.selectedRelPath) return;
+  clearArmedAction();
+  const res = await callServer<{
+    ok: boolean;
+    conflict?: boolean;
+    message: string;
+  }>("review_revert_hunk", {
+    workspaceId: state.activeWorkspaceId,
+    relPath: state.selectedRelPath,
+    hunkIndex,
+    expectedHeader,
+    ...(state.viewMode === "conversation" && state.activeConversationId
+      ? { conversationId: state.activeConversationId }
+      : {}),
+    contextLines: 3,
+  });
+  if (!res) return;
+  if (res.ok)
+  {
+    setToast("ok", res.message);
+    await loadWorkspaceState(state.activeWorkspaceId, state.selectedRelPath);
+  }
+  else
+  {
+    setToast(res.conflict ? "warn" : "err", res.message);
+    await loadSelectedDiff();
+  }
+}
+
+async function handleSaveComment(): Promise<void>
+{
+  if (!state.activeWorkspaceId || !state.commentDraft) return;
+  const draft = state.commentDraft;
+  const body = draft.body.trim();
+  if (!body)
+  {
+    setToast("warn", "批注内容不能为空。");
+    return;
+  }
+  const res = await callServer<{ ok: boolean; message?: string }>("review_comment_upsert", {
+    workspaceId: state.activeWorkspaceId,
+    ...(draft.id ? { id: draft.id } : {}),
+    relPath: draft.relPath,
+    side: draft.side,
+    line: draft.line,
+    snippet: draft.snippet,
+    body,
+  });
+  if (res?.ok)
+  {
+    state.commentDraft = null;
+    setToast("ok", "批注已保存。");
+    await loadWorkspaceState(state.activeWorkspaceId, state.selectedRelPath ?? undefined);
+  }
+  else if (res?.message)
+  {
+    setToast("err", res.message);
+  }
+}
+
+async function handleDeleteComment(commentId?: string, clearAll = false): Promise<void>
+{
+  if (!state.activeWorkspaceId) return;
+  const res = await callServer<{ ok: boolean }>("review_comment_delete", {
+    workspaceId: state.activeWorkspaceId,
+    ...(commentId ? { commentId } : {}),
+    ...(clearAll ? { clearAll: true } : {}),
+  });
+  if (res?.ok)
+  {
+    await loadWorkspaceState(state.activeWorkspaceId, state.selectedRelPath ?? undefined);
+  }
+}
+
+function buildFormattedCommentsMarkdown(): string
+{
+  const ws = state.workspaceState;
+  if (!ws || ws.comments.length === 0) return "";
+  const grouped = new Map<string, ReviewComment[]>();
+  for (const c of ws.comments)
+  {
+    const list = grouped.get(c.relPath) ?? [];
+    list.push(c);
+    grouped.set(c.relPath, list);
+  }
+
+  const lines: string[] = [
+    `请根据以下 Code Review 批注修改工作区 \`${ws.workspacePath}\` 中的代码：`,
+    "",
+  ];
+  for (const [relPath, list] of grouped.entries())
+  {
+    lines.push(`### \`${relPath}\``);
+    for (const c of list)
+    {
+      const loc =
+        c.side === "file" || c.line === null
+          ? "[文件级]"
+          : c.side === "old"
+            ? `[原文件第 ${c.line} 行]`
+            : `[第 ${c.line} 行]`;
+      lines.push(`- **${loc}**: ${c.body}`);
+      if (c.snippet)
+      {
+        lines.push(`  > \`${c.snippet.trim()}\``);
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trim();
+}
+
+async function handleSendCommentsToAi(): Promise<void>
+{
+  if (!app) return;
+  const text = buildFormattedCommentsMarkdown();
+  if (!text) return;
+  try
+  {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text }],
+    });
+    await handleDeleteComment(undefined, true);
+    state.trayExpanded = false;
+    setToast("ok", "Review 批注已发送到当前对话。");
+  }
+  catch (err)
+  {
+    setToast("err", `发送失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function handleAttachCommentsToContext(): Promise<void>
+{
+  if (!app) return;
+  const text = buildFormattedCommentsMarkdown();
+  const count = state.workspaceState?.comments.length ?? 0;
+  if (!text || count === 0) return;
+  try
+  {
+    await app.updateModelContext({
+      content: [
+        {
+          type: "text",
+          text,
+          _meta: {
+            "com.google.antigravity/ui": {
+              label: `Review 批注 (${count})`,
+            },
+          },
+        },
+      ],
+    });
+    setToast("ok", `已将 ${count} 条批注附加到输入框上下文。`);
+  }
+  catch (err)
+  {
+    setToast("err", `附加失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function handleCopyComments(): Promise<void>
+{
+  const text = buildFormattedCommentsMarkdown();
+  if (!text) return;
+  try
+  {
+    await navigator.clipboard.writeText(text);
+    setToast("ok", "批注已复制为 Markdown。");
+  }
+  catch
+  {
+    setToast("warn", "沙箱限制剪贴板访问，请使用发送或附加到输入框按钮。");
+  }
+}
+
+async function handleClearResolved(): Promise<void>
+{
+  if (!state.activeWorkspaceId) return;
+  const res = await callServer<{ ok: boolean }>("review_clear_workspace", {
+    workspaceId: state.activeWorkspaceId,
+    onlyResolved: true,
+  });
+  if (res?.ok)
+  {
+    setToast("ok", "已清理所有已确认/已撤回记录。");
+    await loadWorkspaces(state.activeWorkspaceId);
+  }
+}
+
+function renderCommentCard(c: ReviewComment): string
+{
+  const loc =
+    c.side === "file" || c.line === null
+      ? "文件批注"
+      : c.side === "old"
+        ? `原 L${c.line}`
+        : `L${c.line}`;
+  return `
+    <div class="comment-card">
+      <div class="comment-card-header">
+        <span><strong>${escapeHtml(loc)}</strong> · ${formatTimeShort(c.updatedAt)}</span>
+        <span style="display:inline-flex;gap:4px;">
+          <button class="btn btn-xs" data-action="edit-comment" data-id="${escapeHtml(c.id)}">编辑</button>
+          <button class="btn btn-xs btn-danger" data-action="delete-comment" data-id="${escapeHtml(c.id)}">删除</button>
+        </span>
+      </div>
+      <div class="comment-card-body">${escapeHtml(c.body)}</div>
+    </div>
+  `;
+}
+
+function renderCommentEditor(): string
+{
+  const d = state.commentDraft;
+  if (!d) return "";
+  const loc =
+    d.side === "file" || d.line === null
+      ? "文件级批注"
+      : d.side === "old"
+        ? `原文件第 ${d.line} 行`
+        : `第 ${d.line} 行`;
+  return `
+    <div class="comment-editor">
+      <div class="comment-card-header" style="margin-bottom:5px;">
+        <span>编写批注 · <strong>${escapeHtml(loc)}</strong></span>
+        <span style="color:var(--fg-3)">Ctrl+Enter 保存</span>
+      </div>
+      <textarea id="comment-textarea" placeholder="写下修改意见（如边界处理、命名、性能问题）...">${escapeHtml(d.body)}</textarea>
+      <div class="comment-editor-actions">
+        <button class="btn btn-xs" data-action="cancel-comment">取消</button>
+        <button class="btn btn-xs btn-primary" data-action="save-comment">保存批注</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderUnifiedHunk(hunk: DiffHunk, diff: FileDiffResult): string
+{
+  const lang = detectLanguageFamily(diff.relPath);
+  const canRevertHunk =
+    (diff.mode === "cumulative" || (diff.mode === "conversation" && Boolean(diff.isLiveLatest))) &&
+    diff.status === "pending" &&
+    !diff.truncated;
+  const armKey = `revert-hunk:${diff.relPath}:${hunk.index}`;
+  const isArmed = state.armedAction === armKey;
+
+  const commentsByKey = new Map<string, ReviewComment[]>();
+  for (const c of diff.comments)
+  {
+    if (c.side === "file" || c.line === null) continue;
+    const key = `${c.side}:${c.line}`;
+    const list = commentsByKey.get(key) ?? [];
+    list.push(c);
+    commentsByKey.set(key, list);
+  }
+
+  let rowsHtml = "";
+  for (const line of hunk.lines)
+  {
+    const rowClass =
+      line.type === "add" ? "line-add" : line.type === "del" ? "line-del" : "line-ctx";
+    const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+    const commentSide: "new" | "old" = line.type === "del" ? "old" : "new";
+    const commentLine = line.type === "del" ? line.oldLine : line.newLine;
+    const lineKey = commentLine !== null ? `${commentSide}:${commentLine}` : "";
+    const lineComments = lineKey ? (commentsByKey.get(lineKey) ?? []) : [];
+    const showEditorHere =
+      state.commentDraft &&
+      state.commentDraft.relPath === diff.relPath &&
+      state.commentDraft.side === commentSide &&
+      state.commentDraft.line === commentLine;
+
+    rowsHtml += `
+      <tr class="diff-row ${rowClass}">
+        <td class="gutter">${line.oldLine ?? ""}</td>
+        <td class="gutter">${line.newLine ?? ""}</td>
+        <td class="gutter-action">
+          ${
+            commentLine !== null
+              ? `<button class="add-comment-btn" title="在此行添加 Review 批注" data-action="open-comment" data-side="${commentSide}" data-line="${commentLine}" data-snippet="${escapeHtml(line.content)}">+</button>`
+              : ""
+          }
+        </td>
+        <td class="sign-col">${sign}</td>
+        <td class="code-col">${highlightCodeLine(line.content, lang)}</td>
+      </tr>
+    `;
+
+    if (lineComments.length > 0 || showEditorHere)
+    {
+      rowsHtml += `
+        <tr class="inline-comment-row">
+          <td colspan="5">
+            ${lineComments.map((c) => renderCommentCard(c)).join("")}
+            ${showEditorHere ? renderCommentEditor() : ""}
+          </td>
+        </tr>
+      `;
+    }
+  }
+
+  return `
+    <div class="hunk-card">
+      <div class="hunk-header">
+        <span>${escapeHtml(hunk.header)}</span>
+        ${
+          canRevertHunk
+            ? `<button class="btn btn-xs ${isArmed ? "btn-danger" : ""}" data-action="revert-hunk" data-hunk-index="${hunk.index}" data-hunk-header="${escapeHtml(hunk.header)}">${isArmed ? "确认撤销此块？" : "撤销此 Hunk"}</button>`
+            : ""
+        }
+      </div>
+      <div class="diff-table-wrap">
+        <table class="diff-table">
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function buildSplitRows(lines: readonly DiffLine[]): Array<{ left: DiffLine | null; right: DiffLine | null }>
+{
+  const pairs: Array<{ left: DiffLine | null; right: DiffLine | null }> = [];
+  let i = 0;
+  while (i < lines.length)
+  {
+    const cur = lines[i]!;
+    if (cur.type === "context")
+    {
+      pairs.push({ left: cur, right: cur });
+      i++;
+      continue;
+    }
+    const dels: DiffLine[] = [];
+    const adds: DiffLine[] = [];
+    while (i < lines.length && lines[i]!.type === "del")
+    {
+      dels.push(lines[i]!);
+      i++;
+    }
+    while (i < lines.length && lines[i]!.type === "add")
+    {
+      adds.push(lines[i]!);
+      i++;
+    }
+    const maxLen = Math.max(dels.length, adds.length);
+    for (let k = 0; k < maxLen; k++)
+    {
+      pairs.push({ left: dels[k] ?? null, right: adds[k] ?? null });
+    }
+  }
+  return pairs;
+}
+
+function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
+{
+  const lang = detectLanguageFamily(diff.relPath);
+  const canRevertHunk =
+    (diff.mode === "cumulative" || (diff.mode === "conversation" && Boolean(diff.isLiveLatest))) &&
+    diff.status === "pending" &&
+    !diff.truncated;
+  const armKey = `revert-hunk:${diff.relPath}:${hunk.index}`;
+  const isArmed = state.armedAction === armKey;
+
+  const commentsByKey = new Map<string, ReviewComment[]>();
+  for (const c of diff.comments)
+  {
+    if (c.side === "file" || c.line === null) continue;
+    const key = `${c.side}:${c.line}`;
+    const list = commentsByKey.get(key) ?? [];
+    list.push(c);
+    commentsByKey.set(key, list);
+  }
+
+  const pairs = buildSplitRows(hunk.lines);
+  let rowsHtml = "";
+
+  for (const pair of pairs)
+  {
+    const leftCls =
+      pair.left === null ? "split-cell-empty" : pair.left.type === "del" ? "line-del" : "";
+    const rightCls =
+      pair.right === null ? "split-cell-empty" : pair.right.type === "add" ? "line-add" : "";
+
+    const leftLine = pair.left?.oldLine ?? null;
+    const rightLine = pair.right?.newLine ?? null;
+
+    const leftComments = leftLine !== null ? (commentsByKey.get(`old:${leftLine}`) ?? []) : [];
+    const rightComments = rightLine !== null ? (commentsByKey.get(`new:${rightLine}`) ?? []) : [];
+    const showEditorLeft =
+      state.commentDraft &&
+      state.commentDraft.relPath === diff.relPath &&
+      state.commentDraft.side === "old" &&
+      state.commentDraft.line === leftLine;
+    const showEditorRight =
+      state.commentDraft &&
+      state.commentDraft.relPath === diff.relPath &&
+      state.commentDraft.side === "new" &&
+      state.commentDraft.line === rightLine;
+
+    rowsHtml += `
+      <tr class="diff-row">
+        <td class="gutter ${leftCls}">${leftLine ?? ""}</td>
+        <td class="gutter-action ${leftCls}">
+          ${
+            leftLine !== null && pair.left?.type === "del"
+              ? `<button class="add-comment-btn" title="在原行添加批注" data-action="open-comment" data-side="old" data-line="${leftLine}" data-snippet="${escapeHtml(pair.left.content)}">+</button>`
+              : ""
+          }
+        </td>
+        <td class="code-col ${leftCls}" style="width:48%;">${pair.left ? highlightCodeLine(pair.left.content, lang) : ""}</td>
+        <td class="gutter split-divider ${rightCls}">${rightLine ?? ""}</td>
+        <td class="gutter-action ${rightCls}">
+          ${
+            rightLine !== null
+              ? `<button class="add-comment-btn" title="在新行添加批注" data-action="open-comment" data-side="new" data-line="${rightLine}" data-snippet="${escapeHtml(pair.right?.content ?? "")}">+</button>`
+              : ""
+          }
+        </td>
+        <td class="code-col ${rightCls}" style="width:48%;">${pair.right ? highlightCodeLine(pair.right.content, lang) : ""}</td>
+      </tr>
+    `;
+
+    if (leftComments.length > 0 || rightComments.length > 0 || showEditorLeft || showEditorRight)
+    {
+      rowsHtml += `
+        <tr class="inline-comment-row">
+          <td colspan="6">
+            ${[...leftComments, ...rightComments].map((c) => renderCommentCard(c)).join("")}
+            ${showEditorLeft || showEditorRight ? renderCommentEditor() : ""}
+          </td>
+        </tr>
+      `;
+    }
+  }
+
+  return `
+    <div class="hunk-card">
+      <div class="hunk-header">
+        <span>${escapeHtml(hunk.header)}</span>
+        ${
+          canRevertHunk
+            ? `<button class="btn btn-xs ${isArmed ? "btn-danger" : ""}" data-action="revert-hunk" data-hunk-index="${hunk.index}" data-hunk-header="${escapeHtml(hunk.header)}">${isArmed ? "确认撤销此块？" : "撤销此 Hunk"}</button>`
+            : ""
+        }
+      </div>
+      <div class="diff-table-wrap">
+        <table class="diff-table">
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function renderDiffPane(): string
+{
+  if (state.diffLoading)
+  {
+    return `<div class="diff-pane"><div class="empty-state"><div class="empty-sub">正在计算 Diff...</div></div></div>`;
+  }
+
+  const diff = state.activeDiff;
+  if (!diff)
+  {
+    return `
+      <div class="diff-pane">
+        <div class="empty-state">
+          <div class="empty-title">暂无选中文件的 Diff</div>
+          <div class="empty-sub">模型调用 <code>apply_edits</code> 修改文件后，变更清单与逐行 Diff 会自动同步到这里。</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const fileLevelComments = diff.comments.filter((c) => c.side === "file" || c.line === null);
+  const showFileCommentEditor =
+    state.commentDraft &&
+    state.commentDraft.relPath === diff.relPath &&
+    state.commentDraft.side === "file";
+
+  const revertArmKey = `revert-file:${diff.relPath}`;
+  const isRevertArmed = state.armedAction === revertArmKey;
+
+  const conflictBanner =
+    state.pendingRevertConflict && state.pendingRevertConflict.relPath === diff.relPath
+      ? `
+        <div class="conflict-box">
+          <span>⚠ ${escapeHtml(state.pendingRevertConflict.message)}</span>
+          <span style="display:inline-flex;gap:5px;">
+            <button class="btn btn-xs btn-danger" data-action="force-revert-file">强制覆盖 Revert</button>
+            <button class="btn btn-xs" data-action="dismiss-conflict">取消</button>
+          </span>
+        </div>
+      `
+      : "";
+
+  const statusBadges: string[] = [];
+  if (diff.created) statusBadges.push(`<span class="pill pill-ok">NEW</span>`);
+  if (diff.status === "accepted") statusBadges.push(`<span class="pill pill-accent">已 Accept</span>`);
+  if (diff.status === "reverted") statusBadges.push(`<span class="pill">已 Revert</span>`);
+  if (diff.reviewed && diff.status === "pending") statusBadges.push(`<span class="pill pill-ok">✓ 已审阅</span>`);
+  if (diff.externallyModified) statusBadges.push(`<span class="pill pill-warn">外部已改</span>`);
+  if (diff.deletedOnDisk) statusBadges.push(`<span class="pill pill-err">磁盘已删</span>`);
+
+  let bodyHtml = "";
+  if (fileLevelComments.length > 0 || showFileCommentEditor)
+  {
+    bodyHtml += `<div style="margin-bottom:10px;">
+      ${fileLevelComments.map((c) => renderCommentCard(c)).join("")}
+      ${showFileCommentEditor ? renderCommentEditor() : ""}
+    </div>`;
+  }
+
+  if (diff.isBinary)
+  {
+    bodyHtml += `<div class="empty-state"><div class="empty-title">二进制文件</div><div class="empty-sub">不支持文本 Diff 展示，可使用右上角 Revert 恢复到改前快照。</div></div>`;
+  }
+  else if (diff.unchanged)
+  {
+    bodyHtml += `<div class="empty-state"><div class="empty-title">与基线一致（无差异）</div><div class="empty-sub">当前磁盘内容与修改前基线完全相同。</div></div>`;
+  }
+  else if (diff.hunks.length === 0)
+  {
+    bodyHtml += `<div class="empty-state"><div class="empty-title">无可展示的变更块</div></div>`;
+  }
+  else
+  {
+    if (diff.truncated)
+    {
+      bodyHtml += `<div class="conflict-box" style="margin-bottom:8px;"><span>改动行数超过精确 Myers 阈值，已切换为大块展示；回滚请使用文件级 Revert。</span></div>`;
+    }
+    bodyHtml += diff.hunks
+      .map((h) =>
+        state.diffLayout === "split" ? renderSplitHunk(h, diff) : renderUnifiedHunk(h, diff),
+      )
+      .join("");
+  }
+
+  return `
+    <div class="diff-pane">
+      <div class="diff-header">
+        <div class="diff-title-row">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+            <span class="diff-path">${escapeHtml(diff.relPath)}</span>
+            ${statusBadges.join("")}
+            <span class="file-stats">
+              <span class="stat-add">+${diff.addedLines}</span>
+              <span class="stat-del">-${diff.deletedLines}</span>
+            </span>
+          </div>
+          <div class="segmented">
+            <button class="${state.diffLayout === "unified" ? "active" : ""}" data-action="set-layout" data-layout="unified">Unified</button>
+            <button class="${state.diffLayout === "split" ? "active" : ""}" data-action="set-layout" data-layout="split">Split</button>
+          </div>
+        </div>
+        <div class="diff-actions">
+          ${
+            state.canOpenOriginal
+              ? `<button class="btn btn-xs" data-action="open-original" data-abs-path="${escapeHtml(diff.absPath)}">打开原文件</button>`
+              : ""
+          }
+          <button class="btn btn-xs" data-action="open-file-comment">+ 文件批注</button>
+          ${
+            diff.status === "pending"
+              ? `
+                <button class="btn btn-xs" data-action="toggle-reviewed-active">${diff.reviewed ? "取消已审" : "标记已审"}</button>
+                <button class="btn btn-xs btn-ok" data-action="accept-active">Accept</button>
+                <button class="btn btn-xs btn-danger" data-action="revert-file">${isRevertArmed ? "确认撤销整个文件？" : "Revert 文件"}</button>
+              `
+              : ""
+          }
+        </div>
+        ${conflictBanner}
+      </div>
+      <div class="diff-scroll">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function renderReviewTray(): string
+{
+  const ws = state.workspaceState;
+  const comments = ws?.comments ?? [];
+  if (comments.length === 0) return "";
+
+  const listHtml = state.trayExpanded
+    ? `
+      <div class="review-tray-list">
+        ${comments
+          .map((c) =>
+          {
+            const loc = c.side === "file" || c.line === null ? "文件" : `L${c.line}`;
+            return `
+              <div class="tray-comment-item" data-action="jump-comment" data-rel-path="${escapeHtml(c.relPath)}">
+                <div style="min-width:0;flex:1;">
+                  <div style="font-size:11px;color:var(--fg-2);font-family:var(--font-mono);">${escapeHtml(c.relPath)} · ${escapeHtml(loc)}</div>
+                  <div style="font-size:12px;white-space:pre-wrap;word-break:break-word;">${escapeHtml(c.body)}</div>
+                </div>
+                <button class="btn btn-xs btn-danger" data-action="delete-comment" data-id="${escapeHtml(c.id)}">删</button>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="review-tray">
+      <div class="review-tray-bar">
+        <button class="btn btn-xs" data-action="toggle-tray">
+          ${state.trayExpanded ? "▾" : "▸"} 待发 Review 批注 (${comments.length})
+        </button>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          ${
+            state.canSendMessage
+              ? `<button class="btn btn-xs btn-primary" data-action="send-comments">发送给 AI 修改</button>`
+              : ""
+          }
+          ${
+            state.canUpdateContext
+              ? `<button class="btn btn-xs" data-action="attach-comments">附到输入框</button>`
+              : ""
+          }
+          <button class="btn btn-xs" data-action="copy-comments">复制</button>
+          <button class="btn btn-xs btn-danger" data-action="clear-comments">清空</button>
+        </div>
+      </div>
+      ${listHtml}
+    </div>
+  `;
+}
+
+function render(): void
+{
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  const ws = state.workspaceState;
+  const activeConv = getActiveConversation();
+  const convList = ws?.conversations ?? [];
+  const scopeFiles =
+    state.viewMode === "conversation"
+      ? (activeConv?.files ?? [])
+      : (ws?.files ?? []);
+  const pendingCount = scopeFiles.filter((f) => f.status === "pending").length;
+  const reviewedCount = scopeFiles.filter((f) => f.status === "pending" && f.reviewed).length;
+  const resolvedCount = scopeFiles.filter((f) => f.status !== "pending").length;
+  const totalResolvedAll = ws ? ws.files.filter((f) => f.status !== "pending").length : 0;
+  const visibleFiles = getVisibleFiles();
+
+  const workspaceOptions =
+    state.workspaces.length === 0
+      ? `<option value="">暂无已追踪工作区</option>`
+      : state.workspaces
+          .map((w) =>
+          {
+            const label = `${shortWorkspaceName(w.workspacePath)} (${w.pendingCount} 待审)`;
+            return `<option value="${escapeHtml(w.workspaceId)}" title="${escapeHtml(w.workspacePath)}" ${w.workspaceId === state.activeWorkspaceId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+          })
+          .join("");
+
+  const conversationSelector =
+    state.viewMode === "conversation" && convList.length > 0
+      ? `
+        <select class="select" id="conversation-select" style="max-width:100%;flex:1;">
+          ${convList
+            .map((c) =>
+            {
+              const batchNote = c.batchCount > 1 ? ` · 合并 ${c.batchCount} 批` : " · 1 批";
+              const label = `${c.title} · ${c.fileCount} 文件${batchNote} · ${formatTimeShort(c.updatedAt)}`;
+              return `<option value="${escapeHtml(c.conversationId)}" ${c.conversationId === activeConv?.conversationId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+            })
+            .join("")}
+        </select>
+      `
+      : "";
+
+  const batchSelector =
+    state.viewMode === "batch" && ws && ws.batches.length > 0
+      ? `
+        <select class="select" id="batch-select" style="max-width:100%;flex:1;">
+          ${ws.batches
+            .map((b, idx) =>
+            {
+              const num = ws.batches.length - idx;
+              const verify = b.verifyStatus ? ` [${b.verifyStatus}]` : "";
+              const label = `#${num} · ${formatTimeShort(b.timestamp)} · ${b.fileCount} 文件${verify} · ${b.summary}`;
+              return `<option value="${escapeHtml(b.batchId)}" ${b.batchId === state.activeBatchId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+            })
+            .join("")}
+        </select>
+      `
+      : "";
+
+  const toastHtml = state.toast
+    ? `
+      <div class="toast toast-${state.toast.kind}">
+        <span>${escapeHtml(state.toast.text)}</span>
+        <button class="btn btn-xs" data-action="dismiss-toast">✕</button>
+      </div>
+    `
+    : "";
+
+  const fileItemsHtml =
+    visibleFiles.length === 0
+      ? `<div class="empty-state" style="padding:18px 10px;"><div class="empty-sub">${state.loading ? "加载中..." : "当前筛选下无文件"}</div></div>`
+      : visibleFiles
+          .map((f) =>
+          {
+            const { base, dir } = splitRelPath(f.relPath);
+            const selected = f.relPath === state.selectedRelPath ? "selected" : "";
+            const badge = f.created
+              ? `<span class="pill pill-ok">N</span>`
+              : f.externallyModified
+                ? `<span class="pill pill-warn">E</span>`
+                : f.status === "accepted"
+                  ? `<span class="pill pill-accent">✓</span>`
+                  : f.status === "reverted"
+                    ? `<span class="pill">↺</span>`
+                    : `<span class="pill">M</span>`;
+            return `
+              <div class="file-item ${selected} status-${f.status}" data-action="select-file" data-rel-path="${escapeHtml(f.relPath)}">
+                ${
+                  state.viewMode !== "batch" && f.status === "pending"
+                    ? `<input type="checkbox" class="file-check" title="标记已审阅" data-action="toggle-reviewed" data-rel-path="${escapeHtml(f.relPath)}" ${f.reviewed ? "checked" : ""} />`
+                    : ""
+                }
+                <div class="file-meta">
+                  <div class="file-name-row">
+                    ${badge}
+                    <span class="file-basename" title="${escapeHtml(f.relPath)}">${escapeHtml(base)}</span>
+                    ${f.source === "mixed" ? `<span class="pill" title="含 agy-fast 与原生编辑">F+N</span>` : f.source === "native" ? `<span class="pill" title="原生 edit_file/write_file 修改">NTV</span>` : ""}
+                    ${f.editCount && f.editCount > 1 ? `<span class="pill" title="本视图内合并了 ${f.editCount} 次修改">×${f.editCount}</span>` : ""}
+                    ${f.commentCount > 0 ? `<span class="pill pill-accent">💬${f.commentCount}</span>` : ""}
+                  </div>
+                  ${dir ? `<div class="file-dir">${escapeHtml(dir)}</div>` : ""}
+                </div>
+                <div class="file-stats">
+                  ${f.addedLines > 0 ? `<span class="stat-add">+${f.addedLines}</span>` : ""}
+                  ${f.deletedLines > 0 ? `<span class="stat-del">-${f.deletedLines}</span>` : ""}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+  root.innerHTML = `
+    <div class="topbar">
+      <div class="topbar-row">
+        <div class="topbar-group">
+          <span class="brand">⚡ agy-fast Review</span>
+          <select class="select" id="workspace-select" title="${escapeHtml(ws?.workspacePath ?? "")}">
+            ${workspaceOptions}
+          </select>
+          ${pendingCount > 0 ? `<span class="pill pill-accent">${reviewedCount}/${pendingCount} 已审</span>` : ""}
+        </div>
+        <div class="topbar-group">
+          <button class="btn btn-xs" data-action="refresh">刷新</button>
+          ${
+            pendingCount > 0
+              ? state.viewMode === "conversation"
+                ? `<button class="btn btn-xs btn-ok" data-action="accept-scope">Accept 本对话</button>`
+                : `<button class="btn btn-xs btn-ok" data-action="accept-all">Accept 全部</button>`
+              : ""
+          }
+          ${totalResolvedAll > 0 ? `<button class="btn btn-xs" data-action="clear-resolved" title="清理已 Accept/Revert 记录">清理已处理</button>` : ""}
+        </div>
+      </div>
+      <div class="topbar-row">
+        <div class="segmented">
+          <button class="${state.viewMode === "conversation" ? "active" : ""}" data-action="set-view-mode" data-mode="conversation">按对话 (${convList.length})</button>
+          <button class="${state.viewMode === "cumulative" ? "active" : ""}" data-action="set-view-mode" data-mode="cumulative">累计总 Diff</button>
+          <button class="${state.viewMode === "batch" ? "active" : ""}" data-action="set-view-mode" data-mode="batch">按批次 (${ws?.batches.length ?? 0})</button>
+        </div>
+        ${conversationSelector}
+        ${batchSelector}
+      </div>
+    </div>
+    ${toastHtml}
+    <div class="main-body">
+      <div class="file-pane ${state.filePaneCollapsed ? "collapsed" : ""}">
+        <div class="file-pane-header">
+          ${
+            state.filePaneCollapsed
+              ? `<button class="btn btn-xs" data-action="toggle-file-pane" title="展开文件列表">▸</button>`
+              : `
+                <div class="file-filter-tabs">
+                  ${
+                    state.viewMode !== "batch"
+                      ? `
+                        <button class="${state.fileFilter === "pending" ? "active" : ""}" data-action="set-filter" data-filter="pending">待审 (${pendingCount})</button>
+                        <button class="${state.fileFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部 (${scopeFiles.length})</button>
+                        <button class="${state.fileFilter === "resolved" ? "active" : ""}" data-action="set-filter" data-filter="resolved">已处理 (${resolvedCount})</button>
+                      `
+                      : `<span style="font-size:11px;color:var(--fg-2);font-weight:600;">本批次修改 (${visibleFiles.length})</span>`
+                  }
+                </div>
+                <button class="btn btn-xs" data-action="toggle-file-pane" title="折叠文件列表">▾</button>
+              `
+          }
+        </div>
+        ${state.filePaneCollapsed ? "" : `<div class="file-list">${fileItemsHtml}</div>`}
+      </div>
+      ${renderDiffPane()}
+    </div>
+    ${renderReviewTray()}
+  `;
+
+  // Focus active comment textarea if just opened.
+  const ta = document.getElementById("comment-textarea") as HTMLTextAreaElement | null;
+  if (ta)
+  {
+    ta.addEventListener("input", () =>
+    {
+      if (state.commentDraft) state.commentDraft.body = ta.value;
+    });
+    ta.addEventListener("keydown", (ev) =>
+    {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter")
+      {
+        ev.preventDefault();
+        void handleSaveComment();
+      }
+      else if (ev.key === "Escape")
+      {
+        state.commentDraft = null;
+        render();
+      }
+    });
+    ta.focus();
+  }
+}
+
+function bindGlobalEvents(): void
+{
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  root.addEventListener("change", (ev) =>
+  {
+    const target = ev.target as HTMLElement;
+    if (target.id === "workspace-select")
+    {
+      const wsId = (target as HTMLSelectElement).value;
+      if (wsId)
+      {
+        state.activeWorkspaceId = wsId;
+        state.selectedRelPath = null;
+        state.activeConversationId = null;
+        state.activeBatchId = null;
+        void loadWorkspaceState(wsId);
+      }
+      return;
+    }
+    if (target.id === "conversation-select")
+    {
+      const convId = (target as HTMLSelectElement).value;
+      if (convId)
+      {
+        state.activeConversationId = convId;
+        const conv = getActiveConversation();
+        if (conv && state.fileFilter === "pending" && conv.pendingCount === 0 && conv.files.length > 0)
+        {
+          state.fileFilter = "all";
+        }
+        const visible = getVisibleFiles();
+        state.selectedRelPath = visible[0]?.relPath ?? null;
+        render();
+        void loadSelectedDiff();
+      }
+      return;
+    }
+    if (target.id === "batch-select")
+    {
+      const batchId = (target as HTMLSelectElement).value;
+      if (batchId)
+      {
+        state.activeBatchId = batchId;
+        const visible = getVisibleFiles();
+        state.selectedRelPath = visible[0]?.relPath ?? null;
+        render();
+        void loadSelectedDiff();
+      }
+      return;
+    }
+    if (target.getAttribute("data-action") === "toggle-reviewed")
+    {
+      ev.stopPropagation();
+      const relPath = target.getAttribute("data-rel-path");
+      const checked = (target as HTMLInputElement).checked;
+      if (relPath)
+      {
+        void handleToggleReviewed(relPath, checked);
+      }
+    }
+  });
+
+  root.addEventListener("click", (ev) =>
+  {
+    const target = (ev.target as HTMLElement).closest("[data-action]") as HTMLElement | null;
+    if (!target) return;
+    const action = target.getAttribute("data-action");
+
+    if (action === "toggle-reviewed")
+    {
+      ev.stopPropagation();
+      return;
+    }
+
+    switch (action)
+    {
+      case "refresh":
+        void loadWorkspaces(state.activeWorkspaceId ?? undefined, state.selectedRelPath ?? undefined);
+        break;
+      case "accept-all":
+        void handleAccept();
+        break;
+      case "accept-scope":
+      {
+        const conv = getActiveConversation();
+        const pendingRelPaths = (conv?.files ?? [])
+          .filter((f) => f.status === "pending")
+          .map((f) => f.relPath);
+        if (pendingRelPaths.length > 0)
+        {
+          void handleAccept(pendingRelPaths);
+        }
+        break;
+      }
+      case "clear-resolved":
+        void handleClearResolved();
+        break;
+      case "set-view-mode":
+      {
+        const mode = target.getAttribute("data-mode") as "conversation" | "cumulative" | "batch";
+        if (mode && mode !== state.viewMode)
+        {
+          state.viewMode = mode;
+          const visible = getVisibleFiles();
+          if (!visible.some((f) => f.relPath === state.selectedRelPath))
+          {
+            state.selectedRelPath = visible[0]?.relPath ?? null;
+          }
+          render();
+          void loadSelectedDiff();
+        }
+        break;
+      }
+      case "set-filter":
+      {
+        const filter = target.getAttribute("data-filter") as "pending" | "all" | "resolved";
+        if (filter)
+        {
+          state.fileFilter = filter;
+          const visible = getVisibleFiles();
+          if (!visible.some((f) => f.relPath === state.selectedRelPath))
+          {
+            state.selectedRelPath = visible[0]?.relPath ?? null;
+          }
+          render();
+          void loadSelectedDiff();
+        }
+        break;
+      }
+      case "toggle-file-pane":
+        state.filePaneCollapsed = !state.filePaneCollapsed;
+        render();
+        break;
+      case "select-file":
+      {
+        const relPath = target.getAttribute("data-rel-path");
+        if (relPath)
+        {
+          state.selectedRelPath = relPath;
+          state.pendingRevertConflict = null;
+          clearArmedAction();
+          render();
+          void loadSelectedDiff();
+        }
+        break;
+      }
+      case "set-layout":
+      {
+        const layout = target.getAttribute("data-layout") as "unified" | "split";
+        if (layout)
+        {
+          state.diffLayout = layout;
+          render();
+        }
+        break;
+      }
+      case "open-original":
+      {
+        const absPath = target.getAttribute("data-abs-path");
+        if (absPath) void openOriginalFile(absPath);
+        break;
+      }
+      case "toggle-reviewed-active":
+      {
+        if (state.activeDiff)
+        {
+          void handleToggleReviewed(state.activeDiff.relPath, !state.activeDiff.reviewed);
+        }
+        break;
+      }
+      case "accept-active":
+      {
+        if (state.activeDiff)
+        {
+          void handleAccept([state.activeDiff.relPath]);
+        }
+        break;
+      }
+      case "revert-file":
+      {
+        if (!state.activeDiff) break;
+        const armKey = `revert-file:${state.activeDiff.relPath}`;
+        if (state.armedAction === armKey)
+        {
+          void handleRevertFile(state.activeDiff.relPath, false);
+        }
+        else
+        {
+          armAction(armKey);
+        }
+        break;
+      }
+      case "force-revert-file":
+      {
+        if (state.pendingRevertConflict)
+        {
+          void handleRevertFile(state.pendingRevertConflict.relPath, true);
+        }
+        break;
+      }
+      case "dismiss-conflict":
+        state.pendingRevertConflict = null;
+        render();
+        break;
+      case "revert-hunk":
+      {
+        if (!state.activeDiff) break;
+        const idx = Number(target.getAttribute("data-hunk-index"));
+        const header = target.getAttribute("data-hunk-header") ?? "";
+        const armKey = `revert-hunk:${state.activeDiff.relPath}:${idx}`;
+        if (state.armedAction === armKey)
+        {
+          void handleRevertHunk(idx, header);
+        }
+        else
+        {
+          armAction(armKey);
+        }
+        break;
+      }
+      case "open-comment":
+      {
+        if (!state.activeDiff) break;
+        const side = (target.getAttribute("data-side") as "new" | "old") ?? "new";
+        const line = Number(target.getAttribute("data-line"));
+        const snippet = target.getAttribute("data-snippet") ?? "";
+        state.commentDraft = {
+          relPath: state.activeDiff.relPath,
+          side,
+          line: Number.isFinite(line) ? line : null,
+          snippet,
+          body: "",
+        };
+        render();
+        break;
+      }
+      case "open-file-comment":
+      {
+        if (!state.activeDiff) break;
+        state.commentDraft = {
+          relPath: state.activeDiff.relPath,
+          side: "file",
+          line: null,
+          snippet: "",
+          body: "",
+        };
+        render();
+        break;
+      }
+      case "edit-comment":
+      {
+        ev.stopPropagation();
+        const id = target.getAttribute("data-id");
+        const existing = state.workspaceState?.comments.find((c) => c.id === id);
+        if (existing)
+        {
+          state.commentDraft = {
+            id: existing.id,
+            relPath: existing.relPath,
+            side: existing.side,
+            line: existing.line,
+            snippet: existing.snippet,
+            body: existing.body,
+          };
+          render();
+        }
+        break;
+      }
+      case "delete-comment":
+      {
+        ev.stopPropagation();
+        const id = target.getAttribute("data-id");
+        if (id) void handleDeleteComment(id, false);
+        break;
+      }
+      case "save-comment":
+        void handleSaveComment();
+        break;
+      case "cancel-comment":
+        state.commentDraft = null;
+        render();
+        break;
+      case "toggle-tray":
+        state.trayExpanded = !state.trayExpanded;
+        render();
+        break;
+      case "jump-comment":
+      {
+        const relPath = target.getAttribute("data-rel-path");
+        if (relPath && relPath !== state.selectedRelPath)
+        {
+          state.viewMode = "cumulative";
+          state.fileFilter = "all";
+          state.selectedRelPath = relPath;
+          render();
+          void loadSelectedDiff();
+        }
+        break;
+      }
+      case "send-comments":
+        void handleSendCommentsToAi();
+        break;
+      case "attach-comments":
+        void handleAttachCommentsToContext();
+        break;
+      case "copy-comments":
+        void handleCopyComments();
+        break;
+      case "clear-comments":
+        void handleDeleteComment(undefined, true);
+        break;
+      case "dismiss-toast":
+        state.toast = null;
+        render();
+        break;
+    }
+  });
+}
+
+async function bootstrapSidecar(): Promise<void>
+{
+  state.connected = true;
+  const rawSearch =
+    (typeof (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__?: string }).__ANTIGRAVITY_SIDECAR_SEARCH__ === "string"
+      ? (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__: string }).__ANTIGRAVITY_SIDECAR_SEARCH__
+      : location.search) || "";
+  const searchParams = new URLSearchParams(rawSearch);
+  const queryConvId = searchParams.get("conversationId")?.trim() || "";
+
+  let preferredWsId: string | undefined;
+  let preferredConvId: string | undefined = queryConvId || undefined;
+  try
+  {
+    const ctxUrl = queryConvId
+      ? `/api/context?conversationId=${encodeURIComponent(queryConvId)}`
+      : "/api/context";
+    const resp = await fetch(ctxUrl);
+    if (resp.ok)
+    {
+      const ctx = (await resp.json()) as {
+        conversationId?: string | null;
+        workspaceId?: string | null;
+      };
+      if (ctx.conversationId) preferredConvId = ctx.conversationId;
+      if (ctx.workspaceId) preferredWsId = ctx.workspaceId;
+    }
+  }
+  catch
+  {
+    // Non-fatal: fall back to latest workspace.
+  }
+
+  await loadWorkspaces(preferredWsId, undefined, preferredConvId);
+
+  // Lightweight live refresh while the side pane is visible (only re-renders when updatedAt advances).
+  if (sidecarPollTimer !== null)
+  {
+    window.clearInterval(sidecarPollTimer);
+  }
+  sidecarPollTimer = window.setInterval(() =>
+  {
+    if (document.hidden || state.commentDraft) return;
+    const wsId = state.activeWorkspaceId;
+    if (!wsId)
+    {
+      void loadWorkspaces(preferredWsId, undefined, preferredConvId);
+      return;
+    }
+    void callServer<{ state: WorkspaceStateView | null }>("review_get_state", {
+      workspaceId: wsId,
+    }).then((fresh) =>
+    {
+      if (!fresh?.state) return;
+      if (fresh.state.updatedAt > (state.workspaceState?.updatedAt ?? 0))
+      {
+        void loadWorkspaceState(
+          wsId,
+          state.selectedRelPath ?? undefined,
+          state.activeConversationId ?? preferredConvId,
+        );
+      }
+    });
+  }, 2500);
+}
+
+async function bootstrap(): Promise<void>
+{
+  bindGlobalEvents();
+  render();
+
+  if (isSidecarMode || !app)
+  {
+    await bootstrapSidecar();
+    return;
+  }
+
+  // Register MCP App handlers BEFORE app.connect() so no initial notification is missed.
+  app.ontoolinput = () =>
+  {
+    state.loading = true;
+    render();
+  };
+
+  app.ontoolresult = (result) =>
+  {
+    const sc = (result as { structuredContent?: Record<string, unknown> })?.structuredContent;
+    const wsId = typeof sc?.workspaceId === "string" ? sc.workspaceId : undefined;
+    const convId = typeof sc?.conversationId === "string" ? sc.conversationId : undefined;
+    const files = Array.isArray(sc?.changedFiles)
+      ? (sc.changedFiles as Array<{ relPath?: string }>)
+      : [];
+    const firstChanged = typeof files[0]?.relPath === "string" ? files[0].relPath : undefined;
+    if (wsId)
+    {
+      state.viewMode = "conversation";
+      state.fileFilter = "pending";
+    }
+    const prevUpdatedAt = state.workspaceState?.updatedAt ?? 0;
+    void loadWorkspaces(wsId, firstChanged, convId).then(() =>
+    {
+      // Re-check briefly after PostToolUse hook finishes authoritative conversation binding.
+      if (postBindRecheckTimer !== null)
+      {
+        window.clearTimeout(postBindRecheckTimer);
+      }
+      const targetWs = wsId ?? state.activeWorkspaceId;
+      if (!targetWs) return;
+      postBindRecheckTimer = window.setTimeout(() =>
+      {
+        postBindRecheckTimer = null;
+        void callServer<{ state: WorkspaceStateView | null }>("review_get_state", {
+          workspaceId: targetWs,
+        }).then((fresh) =>
+        {
+          if (!fresh?.state) return;
+          if (fresh.state.updatedAt > Math.max(prevUpdatedAt, state.workspaceState?.updatedAt ?? 0))
+          {
+            const latestConv = fresh.state.conversations?.[0]?.conversationId;
+            void loadWorkspaceState(targetWs, firstChanged ?? state.selectedRelPath ?? undefined, latestConv);
+          }
+        });
+      }, 320);
+    });
+  };
+
+  app.onhostcontextchanged = (ctx) =>
+  {
+    applyThemeContext(ctx);
+  };
+
+  try
+  {
+    await app.connect();
+    state.connected = true;
+    applyThemeContext(app.getHostContext());
+    const caps = app.getHostCapabilities();
+    state.canSendMessage = Boolean(caps?.message);
+    state.canUpdateContext = Boolean(caps?.updateModelContext);
+    await loadWorkspaces();
+  }
+  catch (err)
+  {
+    state.loading = false;
+    setToast("err", `MCP App 连接失败：${err instanceof Error ? err.message : String(err)}`, 0);
+  }
+}
+
+void bootstrap();

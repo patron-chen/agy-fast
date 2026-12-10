@@ -218,10 +218,14 @@ describe("MCP Stdio Server end-to-end", () => {
         tools: Array<{ name: string; inputSchema: unknown }>;
       }
     ).tools;
+    const coreToolNames = toolList
+      .map((t) => t.name)
+      .filter((n) => n !== "open_review" && !n.startsWith("review_"));
     assert.deepEqual(
-      toolList.map((t) => t.name),
+      coreToolNames,
       ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
     );
+    assert.equal(toolList.length, 16);
     // Default (unknown/third-party host) uses token-saving native array schema
     const applySchema = toolList.find((t) => t.name === "apply_edits")?.inputSchema as {
       properties: { edits: { type: string } };
@@ -376,9 +380,10 @@ describe("MCP Stdio Server end-to-end", () => {
         description: string;
         inputSchema: Record<string, unknown>;
       }>;
-      assert.equal(tools.length, 5);
+      assert.equal(tools.length, 16);
       for (const tool of tools) {
-        const bytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
+        const { _meta: _ignoredMeta, ...modelVisibleTool } = tool as Record<string, unknown>;
+        const bytes = Buffer.byteLength(JSON.stringify(modelVisibleTool), "utf8");
         assert.ok(
           bytes <= MAX_TOOL_SCHEMA_BYTES,
           `tool ${tool.name} (${mode} mode) is ${bytes} UTF-8 bytes, exceeding ${MAX_TOOL_SCHEMA_BYTES}B budget`,
@@ -1458,20 +1463,27 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.deepEqual(cliOverrideStandard, standardTools);
     assert.deepEqual(invalidEnvFallback, standardTools);
 
-    assert.equal(minimalCliTools.length, 5);
+    assert.equal(minimalCliTools.length, 16);
+    const coreTools = new Set(["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"]);
     for (let i = 0; i < minimalCliTools.length; i++) {
       const stdTool = standardTools[i]!;
       const minTool = minimalCliTools[i]!;
       assert.equal(minTool.name, stdTool.name);
       assert.equal(hasDisallowedSchemaKeyword(minTool.inputSchema), false);
       assertStrictMinimalSubset(minTool.inputSchema, minTool.name);
-      const stdBytes = Buffer.byteLength(JSON.stringify(stdTool), "utf8");
-      const minBytes = Buffer.byteLength(JSON.stringify(minTool), "utf8");
+      const { _meta: _stdMeta, ...stdModelVisible } = stdTool as Record<string, unknown>;
+      const { _meta: _minMeta, ...minModelVisible } = minTool as Record<string, unknown>;
+      const stdBytes = Buffer.byteLength(JSON.stringify(stdModelVisible), "utf8");
+      const minBytes = Buffer.byteLength(JSON.stringify(minModelVisible), "utf8");
       assert.ok(minBytes <= 1280, `${minTool.name} minimal schema exceeds 1280B (${minBytes}B)`);
-      assert.ok(
-        minBytes < stdBytes,
-        `${minTool.name} minimal schema (${minBytes}B) should be smaller than standard (${stdBytes}B)`,
-      );
+      if (coreTools.has(minTool.name)) {
+        assert.ok(
+          minBytes < stdBytes,
+          `${minTool.name} minimal schema (${minBytes}B) should be smaller than standard (${stdBytes}B)`,
+        );
+      } else {
+        assert.ok(minBytes <= stdBytes);
+      }
     }
 
     // Crucial regression guard: stripping JSON Schema 'pattern' keyword must NEVER

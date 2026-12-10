@@ -3,8 +3,35 @@ import { fileURLToPath } from "node:url";
 
 export interface McpToolDefinition {
   name: string;
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+}
+
+export interface McpResourceDefinition {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  _meta?: Record<string, unknown>;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  _meta?: Record<string, unknown>;
+}
+
+export type McpResourceHandler = () =>
+  | Promise<McpResourceContent>
+  | McpResourceContent;
+
+interface RegisteredResource {
+  definition: McpResourceDefinition;
+  handler: McpResourceHandler;
 }
 
 export type McpToolDefinitionProvider =
@@ -19,6 +46,8 @@ export interface McpClientInfo {
 export interface McpToolResult {
   text: string;
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
 }
 
 export type McpToolHandler = (
@@ -64,6 +93,7 @@ export const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
 export class McpStdioServer {
   private readonly tools = new Map<string, RegisteredTool>();
+  private readonly resources = new Map<string, RegisteredResource>();
   private readonly serverName: string;
   private readonly serverVersion: string;
   private inFlight = 0;
@@ -262,6 +292,13 @@ export class McpStdioServer {
     this.tools.set(name, { definition, handler });
   }
 
+  registerResource(
+    definition: McpResourceDefinition,
+    handler: McpResourceHandler,
+  ): void {
+    this.resources.set(definition.uri, { definition, handler });
+  }
+
   async handleMessage(
     raw: unknown,
     useContentLength = false,
@@ -362,14 +399,18 @@ export class McpStdioServer {
       } catch {
         // Never fail initialize due to optional host-compat inspection
       }
+      const serverCapabilities: Record<string, unknown> = {
+        tools: {},
+      };
+      if (this.resources.size > 0) {
+        serverCapabilities.resources = {};
+      }
       return {
         jsonrpc: "2.0",
         id,
         result: {
           protocolVersion,
-          capabilities: {
-            tools: {},
-          },
+          capabilities: serverCapabilities,
           serverInfo: {
             name: this.serverName,
             version: this.serverVersion,
@@ -390,7 +431,35 @@ export class McpStdioServer {
     }
 
     if (method === "resources/list") {
-      return { jsonrpc: "2.0", id, result: { resources: [] } };
+      const resources = [...this.resources.values()].map((r) => r.definition);
+      return { jsonrpc: "2.0", id, result: { resources } };
+    }
+
+    if (method === "resources/read") {
+      const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+      const resource = this.resources.get(uri);
+      if (!resource) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32002, message: `Resource not found: ${uri}` },
+        };
+      }
+      try {
+        const content = await resource.handler();
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: { contents: [content] },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: `Resource read error: ${message}` },
+        };
+      }
     }
 
     if (method === "resources/templates/list") {
@@ -468,13 +537,20 @@ export class McpStdioServer {
           await this.waitForRoots();
         }
         const res = await tool.handler(args);
+        const toolResult: Record<string, unknown> = {
+          content: [{ type: "text", text: res.text }],
+          isError: Boolean(res.isError),
+        };
+        if (res.structuredContent !== undefined) {
+          toolResult.structuredContent = res.structuredContent;
+        }
+        if (res._meta !== undefined) {
+          toolResult._meta = res._meta;
+        }
         return {
           jsonrpc: "2.0",
           id,
-          result: {
-            content: [{ type: "text", text: res.text }],
-            isError: Boolean(res.isError),
-          },
+          result: toolResult,
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

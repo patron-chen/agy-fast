@@ -2,8 +2,8 @@
 
 
 // src/session-start.ts
-import { promises as fs4 } from "node:fs";
-import path6 from "node:path";
+import { promises as fs5 } from "node:fs";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -1804,12 +1804,161 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   return primaryWorkspace || validCwd;
 }
 
+// src/utils/review-store.ts
+import { createHash, randomBytes } from "node:crypto";
+import { promises as fs3 } from "node:fs";
+import os4 from "node:os";
+import path5 from "node:path";
+var workspaceLocks = /* @__PURE__ */ new Map();
+function withWorkspaceLock(key, fn) {
+  const prev = workspaceLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (workspaceLocks.get(key) === cleanup) {
+        workspaceLocks.delete(key);
+      }
+    },
+    () => {
+      if (workspaceLocks.get(key) === cleanup) {
+        workspaceLocks.delete(key);
+      }
+    }
+  );
+  workspaceLocks.set(key, cleanup);
+  return next;
+}
+function resolveReviewStoreRoot(env = process.env) {
+  const explicit = env.AGY_FAST_REVIEW_DIR?.trim();
+  if (explicit) {
+    return path5.resolve(explicit);
+  }
+  const pluginData = env.PLUGIN_DATA?.trim();
+  if (pluginData) {
+    return path5.join(path5.resolve(pluginData), "review-store");
+  }
+  const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
+  if (cacheDir) {
+    return path5.join(path5.resolve(cacheDir), "review-store");
+  }
+  return path5.join(os4.homedir(), ".gemini", "cache", "agy-fast", "review-store");
+}
+function computeWorkspaceId(workspacePath) {
+  const canonical = canonicalizeDirSync(workspacePath);
+  const key = process.platform === "win32" || process.platform === "darwin" ? canonical.toLowerCase() : canonical;
+  return createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16);
+}
+function activeConversationsPath(storeRoot) {
+  return path5.join(storeRoot, "active-conversations.json");
+}
+function formatConversationTitle(conversationId, userInput, fallbackSummary) {
+  const cleaned = (userInput ?? "").replace(/\s+/g, " ").trim();
+  if (cleaned) {
+    return cleaned.length > 44 ? `${cleaned.slice(0, 44)}\u2026` : cleaned;
+  }
+  const summary = (fallbackSummary ?? "").replace(/\s+/g, " ").trim();
+  if (summary) {
+    return summary.length > 44 ? `${summary.slice(0, 44)}\u2026` : summary;
+  }
+  if (conversationId === "default") {
+    return "\u9ED8\u8BA4\u5BF9\u8BDD";
+  }
+  return `\u5BF9\u8BDD ${conversationId.slice(0, 8)}`;
+}
+async function readActiveConversationFile(storeRoot) {
+  try {
+    const raw = await fs3.readFile(activeConversationsPath(storeRoot), "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === 1 && parsed.byWorkspace && typeof parsed.byWorkspace === "object") {
+      return parsed;
+    }
+  } catch {
+  }
+  return { version: 1, byWorkspace: {} };
+}
+async function recordActiveConversationContext(options) {
+  const conversationId = options.conversationId.trim();
+  if (!conversationId) {
+    return;
+  }
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const now = Date.now();
+  const candidates = /* @__PURE__ */ new Set();
+  if (options.cwd?.trim()) {
+    candidates.add(canonicalizeDirSync(options.cwd.trim()));
+  }
+  for (const wp of options.workspacePaths ?? []) {
+    if (typeof wp === "string" && wp.trim()) {
+      candidates.add(canonicalizeDirSync(wp.trim()));
+    }
+  }
+  await withWorkspaceLock("__active_conversations__", async () => {
+    const data = await readActiveConversationFile(storeRoot);
+    const prevLatest = data.latest;
+    const resolveTitleFor = (prev) => {
+      if (prev && prev.conversationId === conversationId && prev.title && !prev.title.startsWith("\u5BF9\u8BDD ")) {
+        return prev.title;
+      }
+      return formatConversationTitle(conversationId, options.lastUserInput);
+    };
+    const primaryWs = [...candidates][0];
+    const latestEntry = {
+      conversationId,
+      title: resolveTitleFor(prevLatest),
+      ...options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {},
+      ...primaryWs ? { workspacePath: primaryWs } : {},
+      updatedAt: now
+    };
+    data.latest = latestEntry;
+    for (const wsPath of candidates) {
+      const wsId = computeWorkspaceId(wsPath);
+      const prev = data.byWorkspace[wsId];
+      data.byWorkspace[wsId] = {
+        conversationId,
+        title: resolveTitleFor(prev),
+        ...options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {},
+        workspacePath: wsPath,
+        updatedAt: now
+      };
+    }
+    const cutoff = now - 7 * 24 * 60 * 60 * 1e3;
+    for (const [k, v] of Object.entries(data.byWorkspace)) {
+      if (v.updatedAt < cutoff) {
+        delete data.byWorkspace[k];
+      }
+    }
+    await atomicWriteFile(activeConversationsPath(storeRoot), JSON.stringify(data, null, 2));
+  });
+}
+async function atomicWriteFile(filePath, data, mode) {
+  const dir = path5.dirname(filePath);
+  await fs3.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    await fs3.writeFile(tmpPath, data);
+    if (typeof mode === "number" && process.platform !== "win32") {
+      try {
+        await fs3.chmod(tmpPath, mode);
+      } catch {
+      }
+    }
+    await fs3.rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await fs3.unlink(tmpPath);
+    } catch {
+    }
+    throw err;
+  }
+}
+
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { promises as fs3, realpathSync } from "node:fs";
-import os4 from "node:os";
-import path5 from "node:path";
+import { promises as fs4, realpathSync } from "node:fs";
+import os5 from "node:os";
+import path6 from "node:path";
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -1821,19 +1970,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os4.homedir();
+    return os5.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os4.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path5.resolve(targetPath);
+  const resolved = path6.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path5.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -1841,24 +1990,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path5.dirname(cur);
+      const parent = path6.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path5.basename(cur));
+      tail.push(path6.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path5.resolve(canonical);
+  const normalized = path6.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path5.resolve(custom) : path5.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path5.join(
+    const defaultGlobalPluginDir = path6.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -1869,14 +2018,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path5.join(cacheDir, "installs", installKey);
+      stateDir = path6.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path5.join(stateDir, "update-state.json"),
-    configFile: path5.join(cacheDir, "config.json"),
-    lockFile: path5.join(stateDir, "update.lock")
+    stateFile: path6.join(stateDir, "update-state.json"),
+    configFile: path6.join(cacheDir, "config.json"),
+    lockFile: path6.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -1921,7 +2070,7 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs3.readFile(filePath, "utf8");
+    const raw = await fs4.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
@@ -1932,17 +2081,17 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs3.mkdir(path5.dirname(filePath), { recursive: true });
+  await fs4.mkdir(path6.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs3.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
+  await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
   try {
-    await fs3.rename(tmpPath, filePath);
+    await fs4.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs3.copyFile(tmpPath, filePath);
+      await fs4.copyFile(tmpPath, filePath);
     } finally {
-      await fs3.rm(tmpPath, { force: true }).catch(() => {
+      await fs4.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
@@ -1994,7 +2143,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path5.join(pluginDir, "plugin.json")
+    path6.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2021,7 +2170,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path5.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2060,7 +2209,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path5.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2182,8 +2331,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path6.resolve(
-      path6.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path7.resolve(
+      path7.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2194,6 +2343,25 @@ async function main() {
     if (!workspaceDir) {
       writeAndExit("{}\n");
       return;
+    }
+    if (process.env.AGY_FAST_REVIEW_APP !== "0") {
+      const convId = (typeof payload.conversationId === "string" ? payload.conversationId : "") || (typeof payload.conversation_id === "string" ? payload.conversation_id : "");
+      if (convId.trim()) {
+        const lastInput = (typeof payload.lastUserInput === "string" ? payload.lastUserInput : "") || (typeof payload.last_user_input === "string" ? payload.last_user_input : "");
+        const wsList = [
+          workspaceDir,
+          ...Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
+          ...Array.isArray(payload.workspace_paths) ? payload.workspace_paths : []
+        ].filter((p) => typeof p === "string" && p.trim().length > 0);
+        await recordActiveConversationContext({
+          conversationId: convId.trim(),
+          ...lastInput.trim() ? { lastUserInput: lastInput.trim() } : {},
+          cwd: workspaceDir,
+          workspacePaths: wsList,
+          env: process.env
+        }).catch(() => {
+        });
+      }
     }
     const [snapshot, oversizedRuleFiles] = await Promise.all([
       buildWorkspaceSnapshot(workspaceDir, {
@@ -2222,8 +2390,8 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
-          const hasUpdater = await fs4.access(updaterPath).then(() => true).catch(() => false);
+          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
+          const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(
               {

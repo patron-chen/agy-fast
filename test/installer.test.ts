@@ -48,7 +48,7 @@ describe("installer", () => {
       { env, encoding: "utf8" },
     );
     assert.match(out1, /Installed agy-fast/);
-    assert.match(out1, /MCP server\s+: OK \(5 tools:/);
+    assert.match(out1, /MCP server\s+: OK \(16 tools:/);
     assert.match(out1, /SessionStart: OK/);
 
     // Verify all runtime files (including installer for self-doctor) are present and no node_modules copied
@@ -1035,7 +1035,7 @@ describe("installer", () => {
       name: string;
       inputSchema: Record<string, unknown>;
     }>;
-    assert.equal(tools.length, 5);
+    assert.equal(tools.length, 16);
     assert.equal(
       JSON.stringify(tools).includes('"minimum"'),
       false,
@@ -1066,7 +1066,7 @@ describe("installer", () => {
         [INSTALL_SCRIPT, "doctor"],
         { env, encoding: "utf8" },
       );
-      assert.match(doctorOut, /MCP server\s+: OK \(5 tools:/);
+      assert.match(doctorOut, /MCP server\s+: OK \(16 tools:/);
     } finally {
       await fs.rm(ambientHome, { recursive: true, force: true });
     }
