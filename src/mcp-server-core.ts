@@ -15,6 +15,7 @@ import {
   type ResolvedHostCompat,
 } from "./utils/host-compat.js";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
+import { registerReviewApp } from "./tools/review-tools.js";
 import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
 import {
   runQuickOutline,
@@ -383,6 +384,8 @@ export function createAgyFastServer(
     options.tools !== undefined ? normalizeProvidedTools(options.tools) : undefined;
   const shouldRegister = (name: AgyFastToolName): boolean =>
     !selectedTools || selectedTools.has(name);
+  const reviewAppEnabled =
+    shouldRegister("apply_edits") && env.AGY_FAST_REVIEW_APP !== "0";
   const schemaCompat: SchemaCompatMode =
     options.schemaCompat ??
     parseSchemaCompatMode(env.AGY_FAST_SCHEMA_COMPAT) ??
@@ -506,7 +509,10 @@ export function createAgyFastServer(
         configEditsFormat: savedEditsFormat,
       });
     },
-    shouldRequestRoots: (_toolName, args) => {
+    shouldRequestRoots: (toolName, args) => {
+      if (toolName.startsWith("review_")) {
+        return false;
+      }
       const rawCwd = args.cwd;
       if (rawCwd !== undefined && rawCwd !== null && typeof rawCwd !== "string") {
         return false;
@@ -587,9 +593,20 @@ export function createAgyFastServer(
     async (args) => {
       const resolved = resolveToolArgs<ApplyEditsInput>("apply_edits", args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runApplyEdits(resolved.value);
+      return runApplyEdits(resolved.value, {
+        env,
+        toolSummary: typeof args.toolSummary === "string" ? args.toolSummary : undefined,
+      });
     },
   );
+  }
+
+  if (reviewAppEnabled) {
+    registerReviewApp(server, {
+      pluginRoot: scriptPluginRoot,
+      env,
+      getDefaultCwd: () => defaultCwd,
+    });
   }
 
   if (shouldRegister("read_slices")) {

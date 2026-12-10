@@ -28,6 +28,8 @@
     "rules/AGENTS.md",
     "assets/*.svg",
     "dist/*.mjs",
+    "dist/review-app.html",
+    "sidecars/review/*",
     "scripts/install.mjs",
     "docs/*.md",
     "README.md",
@@ -39,7 +41,7 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "test": "npm run build && node scripts/test.mjs",
     "validate": "agy plugin validate --strict .",
     "install:plugin": "node scripts/install.mjs install",
@@ -59,8 +61,10 @@
     "developer-tools"
   ],
   "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@types/node": "^22.15.0",
     "esbuild": "^0.25.0",
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "zod": "^4.6.7"
   }
 }

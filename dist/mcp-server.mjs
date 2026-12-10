@@ -3,12 +3,12 @@
 
 
 // src/cli-runner.ts
-import { promises as fs9 } from "node:fs";
+import { promises as fs11 } from "node:fs";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
-import { promises as fs5 } from "node:fs";
-import path5 from "node:path";
+import { promises as fs7 } from "node:fs";
+import path7 from "node:path";
 
 // src/utils/arg-validation.ts
 function isPlainObject(value) {
@@ -5652,6 +5652,1513 @@ function reserveSpill(options) {
   };
 }
 
+// src/utils/review-store.ts
+import { createHash, randomBytes } from "node:crypto";
+import { promises as fs6 } from "node:fs";
+import os4 from "node:os";
+import path6 from "node:path";
+
+// src/utils/session-workspace.ts
+import fs5 from "node:fs";
+import path5 from "node:path";
+
+// src/utils/snapshot.ts
+var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
+  "tmp",
+  "temp",
+  "output",
+  "outputs",
+  "artifacts",
+  "ssl",
+  "SSL",
+  "playwright-report",
+  "test-results",
+  "coverage",
+  "logs"
+]);
+var DEFAULT_IGNORE_DIRS_LOWER = new Set(
+  [...DEFAULT_IGNORE_DIRS].map((d) => d.toLowerCase())
+);
+var SNAPSHOT_COLLAPSE_DIRS_LOWER = new Set(
+  [...SNAPSHOT_COLLAPSE_DIRS].map((d) => d.toLowerCase())
+);
+var TIMEOUT_SENTINEL = Symbol("snapshot-timeout");
+var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
+  [
+    "docs",
+    "doc",
+    "assets",
+    "scripts",
+    "test",
+    "tests",
+    "fixtures",
+    "examples",
+    ...SNAPSHOT_COLLAPSE_DIRS
+  ].map((d) => d.toLowerCase())
+);
+
+// src/utils/session-workspace.ts
+function canonicalizeDirSync(dirPath) {
+  const resolved = path5.resolve(dirPath);
+  try {
+    return typeof fs5.realpathSync.native === "function" ? fs5.realpathSync.native(resolved) : fs5.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+function isSameOrSubdir(candidate, root) {
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const normRoot = caseInsensitive ? root.toLowerCase() : root;
+  const rel = path5.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path5.sep}`) && !path5.isAbsolute(rel);
+}
+function isInstalledPluginPath(dirPath) {
+  const posix = dirPath.replace(/\\/g, "/");
+  return /(?:^|\/)(?:\.gemini\/(?:config\/|antigravity[^/]*\/)?plugins|\.agents\/plugins)\/[^/]+(?:\/|$)/i.test(
+    posix
+  );
+}
+function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
+  const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
+  const resolvedCandidate = path5.resolve(candidateDir);
+  const canonCandidate = canonicalizeDirSync(resolvedCandidate);
+  for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
+    if (typeof envRoot === "string" && envRoot.trim()) {
+      const trimmedEnvRoot = envRoot.trim();
+      const resolvedEnvRoot = path5.resolve(trimmedEnvRoot);
+      const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
+      if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
+        if (!allowLinkedDevCheckout) {
+          return trimmedEnvRoot;
+        }
+        const isDevCheckout = fs5.existsSync(
+          path5.join(canonEnvRoot, "src", "mcp-server.ts")
+        );
+        if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
+          return trimmedEnvRoot;
+        }
+      }
+    }
+  }
+  const resolvedScriptRoot = path5.resolve(scriptPluginRoot);
+  const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
+  if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
+    const isRuntimeOnlyInstall = fs5.existsSync(path5.join(canonScriptRoot, "plugin.json")) && !fs5.existsSync(path5.join(canonScriptRoot, "src", "mcp-server.ts"));
+    if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
+      return scriptPluginRoot;
+    }
+  }
+  return null;
+}
+
+// src/utils/review-store.ts
+var DEFAULT_MAX_STORE_MB = 100;
+var MAX_BATCHES_PER_WORKSPACE = 80;
+var MAX_DIFF_LINES_FOR_MYERS = 16e3;
+var MAX_MYERS_EDIT_DISTANCE = 4e3;
+var workspaceLocks = /* @__PURE__ */ new Map();
+function withWorkspaceLock(key, fn) {
+  const prev = workspaceLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (workspaceLocks.get(key) === cleanup) {
+        workspaceLocks.delete(key);
+      }
+    },
+    () => {
+      if (workspaceLocks.get(key) === cleanup) {
+        workspaceLocks.delete(key);
+      }
+    }
+  );
+  workspaceLocks.set(key, cleanup);
+  return next;
+}
+function resolveReviewStoreRoot(env = process.env) {
+  const explicit = env.AGY_FAST_REVIEW_DIR?.trim();
+  if (explicit) {
+    return path6.resolve(explicit);
+  }
+  const pluginData = env.PLUGIN_DATA?.trim();
+  if (pluginData) {
+    return path6.join(path6.resolve(pluginData), "review-store");
+  }
+  const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
+  if (cacheDir) {
+    return path6.join(path6.resolve(cacheDir), "review-store");
+  }
+  return path6.join(os4.homedir(), ".gemini", "cache", "agy-fast", "review-store");
+}
+function getMaxStoreBytes(env = process.env) {
+  const raw = env.AGY_FAST_REVIEW_MAX_MB?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.trunc(parsed * 1024 * 1024);
+    }
+  }
+  return DEFAULT_MAX_STORE_MB * 1024 * 1024;
+}
+function computeWorkspaceId(workspacePath) {
+  const canonical = canonicalizeDirSync(workspacePath);
+  const key = process.platform === "win32" || process.platform === "darwin" ? canonical.toLowerCase() : canonical;
+  return createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16);
+}
+function sha256Buffer(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+function workspaceDirPath(storeRoot, workspaceId) {
+  return path6.join(storeRoot, "workspaces", workspaceId);
+}
+function workspaceStatePath(storeRoot, workspaceId) {
+  return path6.join(workspaceDirPath(storeRoot, workspaceId), "state.json");
+}
+function workspaceBlobsDir(storeRoot, workspaceId) {
+  return path6.join(workspaceDirPath(storeRoot, workspaceId), "blobs");
+}
+function blobFilePath(storeRoot, workspaceId, hash) {
+  return path6.join(workspaceBlobsDir(storeRoot, workspaceId), `${hash}.bin`);
+}
+function activeConversationsPath(storeRoot) {
+  return path6.join(storeRoot, "active-conversations.json");
+}
+function formatConversationTitle(conversationId, userInput, fallbackSummary) {
+  const cleaned = (userInput ?? "").replace(/\s+/g, " ").trim();
+  if (cleaned) {
+    return cleaned.length > 44 ? `${cleaned.slice(0, 44)}\u2026` : cleaned;
+  }
+  const summary = (fallbackSummary ?? "").replace(/\s+/g, " ").trim();
+  if (summary) {
+    return summary.length > 44 ? `${summary.slice(0, 44)}\u2026` : summary;
+  }
+  if (conversationId === "default") {
+    return "\u9ED8\u8BA4\u5BF9\u8BDD";
+  }
+  return `\u5BF9\u8BDD ${conversationId.slice(0, 8)}`;
+}
+async function readActiveConversationFile(storeRoot) {
+  try {
+    const raw = await fs6.readFile(activeConversationsPath(storeRoot), "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === 1 && parsed.byWorkspace && typeof parsed.byWorkspace === "object") {
+      return parsed;
+    }
+  } catch {
+  }
+  return { version: 1, byWorkspace: {} };
+}
+async function resolveActiveConversation(storeRoot, workspaceId, fallbackSummary) {
+  const data = await readActiveConversationFile(storeRoot);
+  const byWs = data.byWorkspace[workspaceId];
+  const now = Date.now();
+  if (byWs && byWs.conversationId) {
+    return {
+      conversationId: byWs.conversationId,
+      conversationTitle: byWs.title || formatConversationTitle(byWs.conversationId, byWs.lastUserInput, fallbackSummary),
+      ...byWs.lastUserInput ? { userPrompt: byWs.lastUserInput } : {}
+    };
+  }
+  if (data.latest && data.latest.conversationId && now - data.latest.updatedAt <= 5 * 60 * 1e3) {
+    return {
+      conversationId: data.latest.conversationId,
+      conversationTitle: data.latest.title || formatConversationTitle(data.latest.conversationId, data.latest.lastUserInput, fallbackSummary),
+      ...data.latest.lastUserInput ? { userPrompt: data.latest.lastUserInput } : {}
+    };
+  }
+  return {
+    conversationId: "default",
+    conversationTitle: formatConversationTitle("default", void 0, fallbackSummary)
+  };
+}
+async function atomicWriteFile(filePath, data, mode) {
+  const dir = path6.dirname(filePath);
+  await fs6.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    await fs6.writeFile(tmpPath, data);
+    if (typeof mode === "number" && process.platform !== "win32") {
+      try {
+        await fs6.chmod(tmpPath, mode);
+      } catch {
+      }
+    }
+    await fs6.rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await fs6.unlink(tmpPath);
+    } catch {
+    }
+    throw err;
+  }
+}
+async function writeBlob(storeRoot, workspaceId, buf) {
+  const hash = sha256Buffer(buf);
+  const target = blobFilePath(storeRoot, workspaceId, hash);
+  try {
+    await fs6.access(target);
+    return hash;
+  } catch {
+    await atomicWriteFile(target, buf);
+    return hash;
+  }
+}
+async function readBlob(storeRoot, workspaceId, hash) {
+  if (!hash) {
+    return null;
+  }
+  try {
+    return await fs6.readFile(blobFilePath(storeRoot, workspaceId, hash));
+  } catch {
+    return null;
+  }
+}
+async function readWorkspaceState(storeRoot, workspaceId) {
+  try {
+    const raw = await fs6.readFile(workspaceStatePath(storeRoot, workspaceId), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== 1 || typeof parsed.workspacePath !== "string") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+async function writeWorkspaceState(storeRoot, state) {
+  state.updatedAt = Date.now();
+  await atomicWriteFile(
+    workspaceStatePath(storeRoot, state.workspaceId),
+    JSON.stringify(state, null, 2)
+  );
+}
+function parseTextLines(buf) {
+  const hasBom = buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191;
+  const raw = (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const crlfCount = (raw.match(/\r\n/g) ?? []).length;
+  const lfCount = (raw.match(/(?<!\r)\n/g) ?? []).length;
+  const eol = crlfCount > lfCount ? "\r\n" : "\n";
+  if (raw.length === 0) {
+    return { lines: [], eol, hasTrailingNewline: false, hasBom };
+  }
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const hasTrailingNewline = normalized.endsWith("\n");
+  const stripped = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
+  const lines = stripped.split("\n");
+  return { lines, eol, hasTrailingNewline, hasBom };
+}
+function serializeTextLines(lines, eol, hasTrailingNewline, hasBom) {
+  let text = lines.join(eol);
+  if (lines.length > 0 && hasTrailingNewline) {
+    text += eol;
+  }
+  const body = Buffer.from(text, "utf8");
+  return hasBom ? Buffer.concat([Buffer.from([239, 187, 191]), body]) : body;
+}
+function computeLineEditScript(oldLines, newLines) {
+  const nTotal = oldLines.length;
+  const mTotal = newLines.length;
+  let prefix = 0;
+  while (prefix < nTotal && prefix < mTotal && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (suffix < nTotal - prefix && suffix < mTotal - prefix && oldLines[nTotal - 1 - suffix] === newLines[mTotal - 1 - suffix]) {
+    suffix++;
+  }
+  const midOldStart = prefix;
+  const midOldEnd = nTotal - suffix;
+  const midNewStart = prefix;
+  const midNewEnd = mTotal - suffix;
+  const n = midOldEnd - midOldStart;
+  const m = midNewEnd - midNewStart;
+  const ops = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ type: "equal", oldIdx: i, newIdx: i });
+  }
+  let truncated = false;
+  if (n === 0 && m === 0) {
+  } else if (n === 0) {
+    for (let j = 0; j < m; j++) {
+      ops.push({ type: "add", newIdx: midNewStart + j });
+    }
+  } else if (m === 0) {
+    for (let i = 0; i < n; i++) {
+      ops.push({ type: "del", oldIdx: midOldStart + i });
+    }
+  } else if (n + m > MAX_DIFF_LINES_FOR_MYERS) {
+    truncated = true;
+    for (let i = 0; i < n; i++) {
+      ops.push({ type: "del", oldIdx: midOldStart + i });
+    }
+    for (let j = 0; j < m; j++) {
+      ops.push({ type: "add", newIdx: midNewStart + j });
+    }
+  } else {
+    const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+    for (let d = 0; d <= maxD; d++) {
+      trace.push(v.slice());
+      for (let k = -d; k <= d; k += 2) {
+        const kIdx = k + offset;
+        let x;
+        if (k === -d || k !== d && (v[kIdx - 1] ?? 0) < (v[kIdx + 1] ?? 0)) {
+          x = v[kIdx + 1] ?? 0;
+        } else {
+          x = (v[kIdx - 1] ?? 0) + 1;
+        }
+        let y = x - k;
+        while (x < n && y < m && oldLines[midOldStart + x] === newLines[midNewStart + y]) {
+          x++;
+          y++;
+        }
+        v[kIdx] = x;
+        if (x >= n && y >= m) {
+          foundD = d;
+          break;
+        }
+      }
+      if (foundD >= 0) {
+        break;
+      }
+    }
+    if (foundD < 0) {
+      truncated = true;
+      for (let i = 0; i < n; i++) {
+        ops.push({ type: "del", oldIdx: midOldStart + i });
+      }
+      for (let j = 0; j < m; j++) {
+        ops.push({ type: "add", newIdx: midNewStart + j });
+      }
+    } else {
+      const midOps = [];
+      let x = n;
+      let y = m;
+      for (let d = foundD; d > 0; d--) {
+        const prevV = trace[d];
+        const k = x - y;
+        const kIdx = k + offset;
+        let prevK;
+        if (k === -d || k !== d && (prevV[kIdx - 1] ?? 0) < (prevV[kIdx + 1] ?? 0)) {
+          prevK = k + 1;
+        } else {
+          prevK = k - 1;
+        }
+        const prevX = prevV[prevK + offset] ?? 0;
+        const prevY = prevX - prevK;
+        while (x > prevX && y > prevY) {
+          midOps.push({ type: "equal", oldIdx: midOldStart + x - 1, newIdx: midNewStart + y - 1 });
+          x--;
+          y--;
+        }
+        if (x === prevX) {
+          midOps.push({ type: "add", newIdx: midNewStart + y - 1 });
+          y--;
+        } else {
+          midOps.push({ type: "del", oldIdx: midOldStart + x - 1 });
+          x--;
+        }
+      }
+      while (x > 0 && y > 0) {
+        midOps.push({ type: "equal", oldIdx: midOldStart + x - 1, newIdx: midNewStart + y - 1 });
+        x--;
+        y--;
+      }
+      midOps.reverse();
+      ops.push(...midOps);
+    }
+  }
+  for (let i = 0; i < suffix; i++) {
+    ops.push({
+      type: "equal",
+      oldIdx: midOldEnd + i,
+      newIdx: midNewEnd + i
+    });
+  }
+  return { ops, truncated };
+}
+function buildUnifiedDiffHunks(oldLines, newLines, contextLines = 3) {
+  const { ops, truncated } = computeLineEditScript(oldLines, newLines);
+  let addedLines = 0;
+  let deletedLines = 0;
+  const changeIndices = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.type === "add") {
+      addedLines++;
+      changeIndices.push(i);
+    } else if (op.type === "del") {
+      deletedLines++;
+      changeIndices.push(i);
+    }
+  }
+  if (changeIndices.length === 0) {
+    return { hunks: [], addedLines: 0, deletedLines: 0, truncated };
+  }
+  const ranges = [];
+  let curStart = Math.max(0, changeIndices[0] - contextLines);
+  let curEnd = Math.min(ops.length - 1, changeIndices[0] + contextLines);
+  for (let i = 1; i < changeIndices.length; i++) {
+    const idx = changeIndices[i];
+    const nextStart = Math.max(0, idx - contextLines);
+    const nextEnd = Math.min(ops.length - 1, idx + contextLines);
+    if (nextStart <= curEnd + 1) {
+      curEnd = Math.max(curEnd, nextEnd);
+    } else {
+      ranges.push({ start: curStart, end: curEnd });
+      curStart = nextStart;
+      curEnd = nextEnd;
+    }
+  }
+  ranges.push({ start: curStart, end: curEnd });
+  const hunks = [];
+  for (let hIdx = 0; hIdx < ranges.length; hIdx++) {
+    const range = ranges[hIdx];
+    const lines = [];
+    let firstOld = null;
+    let firstNew = null;
+    let oldCount = 0;
+    let newCount = 0;
+    for (let i = range.start; i <= range.end; i++) {
+      const op = ops[i];
+      if (op.type === "equal") {
+        const oldLine = op.oldIdx + 1;
+        const newLine = op.newIdx + 1;
+        if (firstOld === null) firstOld = oldLine;
+        if (firstNew === null) firstNew = newLine;
+        oldCount++;
+        newCount++;
+        lines.push({
+          type: "context",
+          oldLine,
+          newLine,
+          content: oldLines[op.oldIdx] ?? ""
+        });
+      } else if (op.type === "del") {
+        const oldLine = op.oldIdx + 1;
+        if (firstOld === null) firstOld = oldLine;
+        oldCount++;
+        lines.push({
+          type: "del",
+          oldLine,
+          newLine: null,
+          content: oldLines[op.oldIdx] ?? ""
+        });
+      } else {
+        const newLine = op.newIdx + 1;
+        if (firstNew === null) firstNew = newLine;
+        newCount++;
+        lines.push({
+          type: "add",
+          oldLine: null,
+          newLine,
+          content: newLines[op.newIdx] ?? ""
+        });
+      }
+    }
+    let oldStart = firstOld ?? 0;
+    let newStart = firstNew ?? 0;
+    if (oldCount === 0) {
+      let precedingOld = 0;
+      for (let i = range.start - 1; i >= 0; i--) {
+        const prevOp = ops[i];
+        if (prevOp.type === "equal" || prevOp.type === "del") {
+          precedingOld = prevOp.oldIdx + 1;
+          break;
+        }
+      }
+      oldStart = precedingOld;
+    }
+    if (newCount === 0) {
+      let precedingNew = 0;
+      for (let i = range.start - 1; i >= 0; i--) {
+        const prevOp = ops[i];
+        if (prevOp.type === "equal" || prevOp.type === "add") {
+          precedingNew = prevOp.newIdx + 1;
+          break;
+        }
+      }
+      newStart = precedingNew;
+    }
+    const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+    hunks.push({
+      index: hIdx,
+      oldStart,
+      oldCount,
+      newStart,
+      newCount,
+      header,
+      lines
+    });
+  }
+  return { hunks, addedLines, deletedLines, truncated };
+}
+function isPathInsideWorkspace(workspacePath, targetPath) {
+  const canonRoot = canonicalizeDirSync(workspacePath);
+  const resolvedTarget = path6.resolve(targetPath);
+  const normRoot = process.platform === "win32" || process.platform === "darwin" ? canonRoot.toLowerCase() : canonRoot;
+  const normTarget = process.platform === "win32" || process.platform === "darwin" ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const rel = path6.relative(normRoot, normTarget);
+  if (!rel || rel === ".") {
+    return false;
+  }
+  if (rel.startsWith("..") || path6.isAbsolute(rel)) {
+    return false;
+  }
+  const segments = toPosixPath(rel).split("/");
+  if (segments.includes(".git")) {
+    return false;
+  }
+  return true;
+}
+async function recordApplyEditsBatch(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const workspacePath = canonicalizeDirSync(options.workspacePath);
+  const workspaceId = computeWorkspaceId(workspacePath);
+  return withWorkspaceLock(workspaceId, async () => {
+    const now = Date.now();
+    const existing = await readWorkspaceState(storeRoot, workspaceId);
+    const state = existing ?? {
+      version: 1,
+      workspaceId,
+      workspacePath,
+      updatedAt: now,
+      files: {},
+      batches: [],
+      comments: []
+    };
+    state.workspacePath = workspacePath;
+    const resolvedConv = options.conversationId?.trim() ? {
+      conversationId: options.conversationId.trim(),
+      conversationTitle: options.conversationTitle?.trim() || formatConversationTitle(options.conversationId.trim(), options.userPrompt, options.summary),
+      ...options.userPrompt?.trim() ? { userPrompt: options.userPrompt.trim() } : {}
+    } : await resolveActiveConversation(storeRoot, workspaceId, options.summary);
+    const priorSameConv = state.batches.find(
+      (b) => b.conversationId === resolvedConv.conversationId && b.conversationTitle && !b.conversationTitle.startsWith("\u5BF9\u8BDD ")
+    );
+    const conversationId = resolvedConv.conversationId;
+    const conversationTitle = priorSameConv?.conversationTitle ?? resolvedConv.conversationTitle;
+    const batchId = `b_${now.toString(36)}_${randomBytes(3).toString("hex")}`;
+    const batchFiles = [];
+    const changedFiles = [];
+    for (const w of options.writes) {
+      const relPath = toPosixPath(w.relPath);
+      const beforeBlob = w.existed && w.originalBuffer !== null ? await writeBlob(storeRoot, workspaceId, w.originalBuffer) : null;
+      const afterBlob = await writeBlob(storeRoot, workspaceId, w.newBuffer);
+      batchFiles.push({
+        relPath,
+        absPath: w.absPath,
+        created: w.created,
+        beforeExisted: w.existed,
+        beforeBlob,
+        afterBlob,
+        hunkCount: w.hunkCount,
+        lineDelta: w.lineDelta
+      });
+      changedFiles.push({
+        relPath,
+        absPath: w.absPath,
+        created: w.created,
+        lineDelta: w.lineDelta
+      });
+      const prevFile = state.files[relPath];
+      if (!prevFile || prevFile.status !== "pending") {
+        state.files[relPath] = {
+          relPath,
+          absPath: w.absPath,
+          status: "pending",
+          reviewed: false,
+          created: w.created,
+          baselineExisted: w.existed,
+          baselineBlob: beforeBlob,
+          baselineMode: w.originalMode,
+          lastAfterBlob: afterBlob,
+          firstTouchedAt: now,
+          lastTouchedAt: now,
+          editCount: 1,
+          batchIds: [batchId]
+        };
+      } else {
+        prevFile.absPath = w.absPath;
+        prevFile.lastAfterBlob = afterBlob;
+        prevFile.lastTouchedAt = now;
+        prevFile.editCount += 1;
+        prevFile.reviewed = false;
+        if (!prevFile.batchIds.includes(batchId)) {
+          prevFile.batchIds.push(batchId);
+        }
+      }
+    }
+    state.batches.push({
+      batchId,
+      timestamp: now,
+      summary: options.summary,
+      ...options.verifyStatus ? { verifyStatus: options.verifyStatus } : {},
+      source: options.source ?? "fast",
+      conversationId,
+      conversationTitle,
+      ...resolvedConv.userPrompt ? { userPrompt: resolvedConv.userPrompt } : {},
+      ...options.conversationId?.trim() ? { conversationBound: true } : {},
+      ...options.hookCallId ? { hookCallId: options.hookCallId } : {},
+      files: batchFiles
+    });
+    if (state.batches.length > MAX_BATCHES_PER_WORKSPACE) {
+      state.batches = state.batches.slice(state.batches.length - MAX_BATCHES_PER_WORKSPACE);
+    }
+    await writeWorkspaceState(storeRoot, state);
+    pruneStorageIfNeeded(storeRoot, getMaxStoreBytes(env)).catch(() => {
+    });
+    const pendingCount = Object.values(state.files).filter((f) => f.status === "pending").length;
+    return {
+      workspaceId,
+      workspacePath,
+      batchId,
+      conversationId,
+      conversationTitle,
+      pendingCount,
+      changedFiles
+    };
+  });
+}
+async function listTrackedWorkspaces(env = process.env) {
+  const storeRoot = resolveReviewStoreRoot(env);
+  const wsParent = path6.join(storeRoot, "workspaces");
+  let entries;
+  try {
+    entries = await fs6.readdir(wsParent);
+  } catch {
+    return [];
+  }
+  const summaries = [];
+  for (const id of entries) {
+    const state = await readWorkspaceState(storeRoot, id);
+    if (!state) continue;
+    const files = Object.values(state.files);
+    const pendingFiles = files.filter((f) => f.status === "pending");
+    summaries.push({
+      workspaceId: state.workspaceId,
+      workspacePath: state.workspacePath,
+      updatedAt: state.updatedAt,
+      pendingCount: pendingFiles.length,
+      reviewedCount: pendingFiles.filter((f) => f.reviewed).length,
+      acceptedCount: files.filter((f) => f.status === "accepted").length,
+      commentCount: state.comments.length,
+      batchCount: state.batches.length
+    });
+  }
+  summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+  return summaries;
+}
+async function computeQuickLineDelta(oldBuf, newBuf) {
+  if (oldBuf && isLikelyBinary(oldBuf) || newBuf && isLikelyBinary(newBuf)) {
+    return { addedLines: 0, deletedLines: 0 };
+  }
+  const oldLines = oldBuf ? parseTextLines(oldBuf).lines : [];
+  const newLines = newBuf ? parseTextLines(newBuf).lines : [];
+  const { addedLines, deletedLines } = buildUnifiedDiffHunks(oldLines, newLines, 0);
+  return { addedLines, deletedLines };
+}
+async function getWorkspaceStateView(workspaceId, env = process.env) {
+  const storeRoot = resolveReviewStoreRoot(env);
+  const state = await readWorkspaceState(storeRoot, workspaceId);
+  if (!state) {
+    return null;
+  }
+  const commentCounts = /* @__PURE__ */ new Map();
+  for (const c of state.comments) {
+    commentCounts.set(c.relPath, (commentCounts.get(c.relPath) ?? 0) + 1);
+  }
+  const diskBufCache = /* @__PURE__ */ new Map();
+  const readDiskCached = async (absPath) => {
+    const cached = diskBufCache.get(absPath);
+    if (cached) return cached;
+    try {
+      const buf = await fs6.readFile(absPath);
+      const entry = { buf, deletedOnDisk: false };
+      diskBufCache.set(absPath, entry);
+      return entry;
+    } catch {
+      const entry = { buf: null, deletedOnDisk: true };
+      diskBufCache.set(absPath, entry);
+      return entry;
+    }
+  };
+  const fileSources = /* @__PURE__ */ new Map();
+  for (const b of state.batches) {
+    const src = b.source === "native" ? "native" : "fast";
+    for (const f of b.files) {
+      let set = fileSources.get(f.relPath);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        fileSources.set(f.relPath, set);
+      }
+      set.add(src);
+    }
+  }
+  const resolveMergedSource = (set) => {
+    if (!set || set.size === 0) return "fast";
+    if (set.size > 1) return "mixed";
+    return set.has("native") ? "native" : "fast";
+  };
+  const fileSummaryMap = /* @__PURE__ */ new Map();
+  const fileSummaries = [];
+  for (const file of Object.values(state.files)) {
+    const { buf: currentBuf, deletedOnDisk } = await readDiskCached(file.absPath);
+    const currentHash = currentBuf ? sha256Buffer(currentBuf) : null;
+    const externallyModified = file.status === "pending" && !deletedOnDisk && currentHash !== null && currentHash !== file.lastAfterBlob;
+    let addedLines = 0;
+    let deletedLines = 0;
+    if (file.status === "pending") {
+      const baseBuf = await readBlob(storeRoot, workspaceId, file.baselineBlob);
+      const stats = await computeQuickLineDelta(baseBuf, currentBuf);
+      addedLines = stats.addedLines;
+      deletedLines = stats.deletedLines;
+    }
+    const summary = {
+      relPath: file.relPath,
+      absPath: file.absPath,
+      status: file.status,
+      reviewed: file.reviewed,
+      created: file.created,
+      source: resolveMergedSource(fileSources.get(file.relPath)),
+      externallyModified,
+      deletedOnDisk,
+      addedLines,
+      deletedLines,
+      editCount: file.editCount,
+      lastTouchedAt: file.lastTouchedAt,
+      commentCount: commentCounts.get(file.relPath) ?? 0
+    };
+    fileSummaries.push(summary);
+    fileSummaryMap.set(file.relPath, summary);
+  }
+  fileSummaries.sort((a, b) => {
+    const rank = (s) => s === "pending" ? 0 : s === "accepted" ? 1 : 2;
+    const rDiff = rank(a.status) - rank(b.status);
+    if (rDiff !== 0) return rDiff;
+    if (a.status === "pending" && a.reviewed !== b.reviewed) {
+      return a.reviewed ? 1 : -1;
+    }
+    return b.lastTouchedAt - a.lastTouchedAt;
+  });
+  const latestConvByFile = /* @__PURE__ */ new Map();
+  for (const b of state.batches) {
+    const cid = b.conversationId || "default";
+    for (const f of b.files) {
+      latestConvByFile.set(f.relPath, cid);
+    }
+  }
+  const convMap = /* @__PURE__ */ new Map();
+  for (const b of state.batches) {
+    const cid = b.conversationId || "default";
+    const batchSource = b.source === "native" ? "native" : "fast";
+    let acc = convMap.get(cid);
+    if (!acc) {
+      acc = {
+        conversationId: cid,
+        title: b.conversationTitle || formatConversationTitle(cid, b.userPrompt, b.summary),
+        startedAt: b.timestamp,
+        updatedAt: b.timestamp,
+        batchIds: [],
+        fileMap: /* @__PURE__ */ new Map()
+      };
+      convMap.set(cid, acc);
+    } else {
+      if (acc.title.startsWith("\u5BF9\u8BDD ") && b.conversationTitle && !b.conversationTitle.startsWith("\u5BF9\u8BDD ")) {
+        acc.title = b.conversationTitle;
+      }
+      acc.updatedAt = Math.max(acc.updatedAt, b.timestamp);
+    }
+    acc.batchIds.push(b.batchId);
+    for (const bf of b.files) {
+      const existingFile = acc.fileMap.get(bf.relPath);
+      if (!existingFile) {
+        acc.fileMap.set(bf.relPath, {
+          relPath: bf.relPath,
+          absPath: bf.absPath,
+          created: bf.created,
+          sources: /* @__PURE__ */ new Set([batchSource]),
+          firstBeforeBlob: bf.beforeBlob,
+          lastAfterBlob: bf.afterBlob,
+          editCount: 1,
+          lastTouchedAt: b.timestamp
+        });
+      } else {
+        existingFile.absPath = bf.absPath;
+        existingFile.sources.add(batchSource);
+        existingFile.lastAfterBlob = bf.afterBlob;
+        existingFile.editCount += 1;
+        existingFile.lastTouchedAt = Math.max(existingFile.lastTouchedAt, b.timestamp);
+      }
+    }
+  }
+  const conversations = [];
+  for (const acc of convMap.values()) {
+    const convFiles = [];
+    for (const cf of acc.fileMap.values()) {
+      const tracked = fileSummaryMap.get(cf.relPath);
+      const isLiveLatest = latestConvByFile.get(cf.relPath) === acc.conversationId && tracked?.status === "pending";
+      const oldBuf = await readBlob(storeRoot, workspaceId, cf.firstBeforeBlob);
+      let newBuf = null;
+      let deletedOnDisk = false;
+      if (isLiveLatest) {
+        const disk = await readDiskCached(cf.absPath);
+        newBuf = disk.buf;
+        deletedOnDisk = disk.deletedOnDisk;
+      } else {
+        newBuf = await readBlob(storeRoot, workspaceId, cf.lastAfterBlob);
+      }
+      const stats = await computeQuickLineDelta(oldBuf, newBuf);
+      convFiles.push({
+        relPath: cf.relPath,
+        absPath: cf.absPath,
+        status: tracked?.status ?? "accepted",
+        reviewed: tracked?.reviewed ?? false,
+        created: cf.created,
+        source: resolveMergedSource(cf.sources),
+        externallyModified: isLiveLatest ? tracked?.externallyModified ?? false : false,
+        deletedOnDisk,
+        isLiveLatest,
+        addedLines: stats.addedLines,
+        deletedLines: stats.deletedLines,
+        editCount: cf.editCount,
+        lastTouchedAt: cf.lastTouchedAt,
+        commentCount: commentCounts.get(cf.relPath) ?? 0
+      });
+    }
+    convFiles.sort((a, b) => {
+      const rank = (s) => s === "pending" ? 0 : s === "accepted" ? 1 : 2;
+      const rDiff = rank(a.status) - rank(b.status);
+      if (rDiff !== 0) return rDiff;
+      if (a.status === "pending" && a.reviewed !== b.reviewed) {
+        return a.reviewed ? 1 : -1;
+      }
+      return b.lastTouchedAt - a.lastTouchedAt;
+    });
+    const pendingConvFiles = convFiles.filter((f) => f.status === "pending");
+    conversations.push({
+      conversationId: acc.conversationId,
+      title: acc.title,
+      startedAt: acc.startedAt,
+      updatedAt: acc.updatedAt,
+      batchCount: acc.batchIds.length,
+      batchIds: acc.batchIds,
+      fileCount: convFiles.length,
+      pendingCount: pendingConvFiles.length,
+      reviewedCount: pendingConvFiles.filter((f) => f.reviewed).length,
+      files: convFiles
+    });
+  }
+  conversations.sort((a, b) => b.updatedAt - a.updatedAt);
+  const batches = [...state.batches].reverse().map((b) => ({
+    batchId: b.batchId,
+    timestamp: b.timestamp,
+    summary: b.summary,
+    ...b.verifyStatus ? { verifyStatus: b.verifyStatus } : {},
+    source: b.source ?? "fast",
+    ...b.conversationId ? { conversationId: b.conversationId } : {},
+    ...b.conversationTitle ? { conversationTitle: b.conversationTitle } : {},
+    fileCount: b.files.length,
+    files: b.files.map((f) => ({
+      relPath: f.relPath,
+      absPath: f.absPath,
+      created: f.created,
+      hunkCount: f.hunkCount,
+      lineDelta: f.lineDelta
+    }))
+  }));
+  return {
+    workspaceId: state.workspaceId,
+    workspacePath: state.workspacePath,
+    updatedAt: state.updatedAt,
+    files: fileSummaries,
+    conversations,
+    batches,
+    comments: state.comments
+  };
+}
+async function getFileDiff(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const state = await readWorkspaceState(storeRoot, options.workspaceId);
+  if (!state) {
+    return null;
+  }
+  const relPath = toPosixPath(options.relPath);
+  const mode = options.mode === "batch" ? "batch" : options.mode === "conversation" ? "conversation" : "cumulative";
+  const contextLines = Math.max(0, Math.min(20, Math.trunc(options.contextLines ?? 3)));
+  const fileState = state.files[relPath];
+  let oldBuf = null;
+  let newBuf = null;
+  let absPath = fileState?.absPath ?? path6.resolve(state.workspacePath, relPath);
+  let created = fileState?.created ?? false;
+  let deletedOnDisk = false;
+  let externallyModified = false;
+  let isLiveLatest = mode === "cumulative";
+  if (mode === "batch") {
+    const batch = state.batches.find((b) => b.batchId === options.batchId);
+    const entry = batch?.files.find((f) => f.relPath === relPath);
+    if (!batch || !entry) {
+      return null;
+    }
+    absPath = entry.absPath;
+    created = entry.created;
+    oldBuf = await readBlob(storeRoot, options.workspaceId, entry.beforeBlob);
+    newBuf = await readBlob(storeRoot, options.workspaceId, entry.afterBlob);
+  } else if (mode === "conversation") {
+    const targetConvId = options.conversationId || "default";
+    const convEntries = [];
+    let latestConvForFile = null;
+    for (const b of state.batches) {
+      const cid = b.conversationId || "default";
+      const entry = b.files.find((f) => f.relPath === relPath);
+      if (entry) {
+        latestConvForFile = cid;
+        if (cid === targetConvId) {
+          convEntries.push(entry);
+        }
+      }
+    }
+    if (convEntries.length === 0) {
+      return null;
+    }
+    const first = convEntries[0];
+    const last = convEntries[convEntries.length - 1];
+    absPath = last.absPath;
+    created = first.created;
+    oldBuf = await readBlob(storeRoot, options.workspaceId, first.beforeBlob);
+    isLiveLatest = latestConvForFile === targetConvId && fileState?.status === "pending";
+    if (isLiveLatest && fileState) {
+      try {
+        newBuf = await fs6.readFile(fileState.absPath);
+      } catch {
+        deletedOnDisk = true;
+        newBuf = null;
+      }
+      if (newBuf !== null) {
+        const currentHash = sha256Buffer(newBuf);
+        externallyModified = currentHash !== fileState.lastAfterBlob;
+      }
+    } else {
+      newBuf = await readBlob(storeRoot, options.workspaceId, last.afterBlob);
+    }
+  } else {
+    if (!fileState) {
+      return null;
+    }
+    oldBuf = await readBlob(storeRoot, options.workspaceId, fileState.baselineBlob);
+    try {
+      newBuf = await fs6.readFile(fileState.absPath);
+    } catch {
+      deletedOnDisk = true;
+      newBuf = null;
+    }
+    if (newBuf !== null) {
+      const currentHash = sha256Buffer(newBuf);
+      externallyModified = fileState.status === "pending" && currentHash !== fileState.lastAfterBlob;
+    }
+  }
+  const isBinary = oldBuf !== null && isLikelyBinary(oldBuf) || newBuf !== null && isLikelyBinary(newBuf);
+  const comments = state.comments.filter((c) => c.relPath === relPath);
+  if (isBinary) {
+    return {
+      workspaceId: state.workspaceId,
+      workspacePath: state.workspacePath,
+      relPath,
+      absPath,
+      mode,
+      ...options.batchId ? { batchId: options.batchId } : {},
+      ...options.conversationId ? { conversationId: options.conversationId } : {},
+      isLiveLatest,
+      status: fileState?.status ?? "accepted",
+      reviewed: fileState?.reviewed ?? false,
+      created,
+      deletedOnDisk,
+      externallyModified,
+      isBinary: true,
+      unchanged: false,
+      truncated: false,
+      addedLines: 0,
+      deletedLines: 0,
+      oldTotalLines: 0,
+      newTotalLines: 0,
+      hunks: [],
+      comments
+    };
+  }
+  const oldParsed = oldBuf ? parseTextLines(oldBuf) : { lines: [] };
+  const newParsed = newBuf ? parseTextLines(newBuf) : { lines: [] };
+  const { hunks, addedLines, deletedLines, truncated } = buildUnifiedDiffHunks(
+    oldParsed.lines,
+    newParsed.lines,
+    contextLines
+  );
+  return {
+    workspaceId: state.workspaceId,
+    workspacePath: state.workspacePath,
+    relPath,
+    absPath,
+    mode,
+    ...options.batchId ? { batchId: options.batchId } : {},
+    ...options.conversationId ? { conversationId: options.conversationId } : {},
+    isLiveLatest,
+    status: fileState?.status ?? "accepted",
+    reviewed: fileState?.reviewed ?? false,
+    created,
+    deletedOnDisk,
+    externallyModified,
+    isBinary: false,
+    unchanged: hunks.length === 0 && !deletedOnDisk,
+    truncated,
+    addedLines,
+    deletedLines,
+    oldTotalLines: oldParsed.lines.length,
+    newTotalLines: newParsed.lines.length,
+    hunks,
+    comments
+  };
+}
+async function revertTrackedFile(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const relPath = toPosixPath(options.relPath);
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: false, message: "Workspace review state not found.", relPath };
+    }
+    const fileState = state.files[relPath];
+    if (!fileState) {
+      return { ok: false, message: `File not tracked: ${relPath}`, relPath };
+    }
+    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath)) {
+      return {
+        ok: false,
+        message: `Refused to revert path outside workspace boundary: ${relPath}`,
+        relPath
+      };
+    }
+    let currentBuf = null;
+    try {
+      currentBuf = await fs6.readFile(fileState.absPath);
+    } catch {
+      currentBuf = null;
+    }
+    if (!options.force && currentBuf !== null && sha256Buffer(currentBuf) !== fileState.lastAfterBlob) {
+      return {
+        ok: false,
+        conflict: true,
+        message: `File '${relPath}' was modified outside agy-fast since the last edit. Confirm force revert to overwrite.`,
+        relPath,
+        fileStatus: fileState.status
+      };
+    }
+    if (!fileState.baselineExisted) {
+      try {
+        await fs6.unlink(fileState.absPath);
+      } catch (err) {
+        const code = err.code;
+        if (code !== "ENOENT") {
+          return {
+            ok: false,
+            message: `Failed to remove created file '${relPath}': ${err instanceof Error ? err.message : String(err)}`,
+            relPath
+          };
+        }
+      }
+    } else {
+      const baseBuf = await readBlob(storeRoot, options.workspaceId, fileState.baselineBlob);
+      if (baseBuf === null) {
+        return {
+          ok: false,
+          message: `Baseline snapshot missing for '${relPath}' (may have been pruned).`,
+          relPath
+        };
+      }
+      await atomicWriteFile(fileState.absPath, baseBuf, fileState.baselineMode);
+    }
+    fileState.status = "reverted";
+    fileState.reviewed = true;
+    state.comments = state.comments.filter((c) => c.relPath !== relPath);
+    await writeWorkspaceState(storeRoot, state);
+    return {
+      ok: true,
+      message: fileState.baselineExisted ? `Reverted '${relPath}' to pre-edit baseline.` : `Deleted newly created file '${relPath}'.`,
+      relPath,
+      fileStatus: "reverted"
+    };
+  });
+}
+async function revertTrackedHunk(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const relPath = toPosixPath(options.relPath);
+  const contextLines = Math.max(0, Math.min(20, Math.trunc(options.contextLines ?? 3)));
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: false, message: "Workspace review state not found.", relPath };
+    }
+    const fileState = state.files[relPath];
+    if (!fileState) {
+      return { ok: false, message: `File not tracked: ${relPath}`, relPath };
+    }
+    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath)) {
+      return {
+        ok: false,
+        message: `Refused to modify path outside workspace boundary: ${relPath}`,
+        relPath
+      };
+    }
+    let currentBuf;
+    try {
+      currentBuf = await fs6.readFile(fileState.absPath);
+    } catch {
+      return {
+        ok: false,
+        message: `Cannot revert hunk: '${relPath}' no longer exists on disk.`,
+        relPath
+      };
+    }
+    let baselineBlobHash = fileState.baselineBlob;
+    if (options.conversationId) {
+      const targetConvId = options.conversationId;
+      for (const b of state.batches) {
+        if ((b.conversationId || "default") !== targetConvId) continue;
+        const entry = b.files.find((f) => f.relPath === relPath);
+        if (entry) {
+          baselineBlobHash = entry.beforeBlob;
+          break;
+        }
+      }
+    }
+    const baseBuf = await readBlob(storeRoot, options.workspaceId, baselineBlobHash);
+    if (isLikelyBinary(currentBuf) || baseBuf !== null && isLikelyBinary(baseBuf)) {
+      return {
+        ok: false,
+        message: `Hunk-level revert is not supported for binary file '${relPath}'.`,
+        relPath
+      };
+    }
+    const oldParsed = baseBuf ? parseTextLines(baseBuf) : { lines: [], eol: "\n", hasTrailingNewline: true, hasBom: false };
+    const newParsed = parseTextLines(currentBuf);
+    const { hunks, truncated } = buildUnifiedDiffHunks(
+      oldParsed.lines,
+      newParsed.lines,
+      contextLines
+    );
+    if (truncated) {
+      return {
+        ok: false,
+        message: `Diff for '${relPath}' exceeded safe hunk-revert threshold; use full-file revert instead.`,
+        relPath
+      };
+    }
+    const hunk = hunks[options.hunkIndex];
+    if (!hunk) {
+      return {
+        ok: false,
+        conflict: true,
+        message: `Hunk #${options.hunkIndex} no longer exists (file changed on disk). Refresh diff and retry.`,
+        relPath
+      };
+    }
+    if (options.expectedHeader && hunk.header !== options.expectedHeader) {
+      return {
+        ok: false,
+        conflict: true,
+        message: `Hunk mismatch (${hunk.header} != ${options.expectedHeader}); file changed on disk. Refresh diff and retry.`,
+        relPath
+      };
+    }
+    const expectedNewSlice = [];
+    const replacementOldSlice = [];
+    for (const line of hunk.lines) {
+      if (line.type === "context") {
+        expectedNewSlice.push(line.content);
+        replacementOldSlice.push(line.content);
+      } else if (line.type === "add") {
+        expectedNewSlice.push(line.content);
+      } else {
+        replacementOldSlice.push(line.content);
+      }
+    }
+    const startIdx = hunk.newCount === 0 ? hunk.newStart : hunk.newStart - 1;
+    if (startIdx < 0 || startIdx + expectedNewSlice.length > newParsed.lines.length) {
+      return {
+        ok: false,
+        conflict: true,
+        message: `Hunk target range out of bounds on disk for '${relPath}'.`,
+        relPath
+      };
+    }
+    for (let i = 0; i < expectedNewSlice.length; i++) {
+      if (newParsed.lines[startIdx + i] !== expectedNewSlice[i]) {
+        return {
+          ok: false,
+          conflict: true,
+          message: `Hunk context mismatch on disk for '${relPath}'. Refresh and retry.`,
+          relPath
+        };
+      }
+    }
+    const updatedLines = [
+      ...newParsed.lines.slice(0, startIdx),
+      ...replacementOldSlice,
+      ...newParsed.lines.slice(startIdx + expectedNewSlice.length)
+    ];
+    const updatedBuf = serializeTextLines(
+      updatedLines,
+      newParsed.eol,
+      newParsed.hasTrailingNewline,
+      newParsed.hasBom
+    );
+    await atomicWriteFile(fileState.absPath, updatedBuf, fileState.baselineMode);
+    const newHash = sha256Buffer(updatedBuf);
+    fileState.lastAfterBlob = await writeBlob(storeRoot, options.workspaceId, updatedBuf);
+    fileState.lastTouchedAt = Date.now();
+    if (fileState.baselineExisted && fileState.baselineBlob && newHash === fileState.baselineBlob) {
+      fileState.status = "reverted";
+      fileState.reviewed = true;
+      state.comments = state.comments.filter((c) => c.relPath !== relPath);
+    }
+    await writeWorkspaceState(storeRoot, state);
+    return {
+      ok: true,
+      message: `Reverted hunk ${hunk.header} in '${relPath}'.`,
+      relPath,
+      fileStatus: fileState.status
+    };
+  });
+}
+async function setFileReviewed(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const relPath = toPosixPath(options.relPath);
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state || !state.files[relPath]) {
+      return { ok: false, relPath, reviewed: false };
+    }
+    state.files[relPath].reviewed = Boolean(options.reviewed);
+    await writeWorkspaceState(storeRoot, state);
+    return { ok: true, relPath, reviewed: state.files[relPath].reviewed };
+  });
+}
+async function acceptTrackedFiles(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: false, acceptedCount: 0 };
+    }
+    const targets = options.relPaths ? new Set(options.relPaths.map((p) => toPosixPath(p))) : null;
+    let acceptedCount = 0;
+    const acceptedSet = /* @__PURE__ */ new Set();
+    for (const file of Object.values(state.files)) {
+      if (file.status !== "pending") continue;
+      if (targets && !targets.has(file.relPath)) continue;
+      file.status = "accepted";
+      file.reviewed = true;
+      acceptedSet.add(file.relPath);
+      acceptedCount++;
+    }
+    if (acceptedCount > 0) {
+      state.comments = state.comments.filter((c) => !acceptedSet.has(c.relPath));
+      await writeWorkspaceState(storeRoot, state);
+    }
+    return { ok: true, acceptedCount };
+  });
+}
+async function upsertReviewComment(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const relPath = toPosixPath(options.relPath);
+  const body = options.body.trim();
+  if (!body) {
+    return { ok: false, message: "Comment body cannot be empty." };
+  }
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: false, message: "Workspace review state not found." };
+    }
+    const now = Date.now();
+    if (options.id) {
+      const existing = state.comments.find((c) => c.id === options.id);
+      if (existing) {
+        existing.body = body;
+        existing.updatedAt = now;
+        await writeWorkspaceState(storeRoot, state);
+        return { ok: true, comment: existing };
+      }
+    }
+    const comment = {
+      id: `c_${now.toString(36)}_${randomBytes(3).toString("hex")}`,
+      relPath,
+      side: options.side,
+      line: options.line,
+      endLine: options.endLine ?? options.line,
+      snippet: (options.snippet ?? "").slice(0, 240),
+      body,
+      createdAt: now,
+      updatedAt: now
+    };
+    state.comments.push(comment);
+    await writeWorkspaceState(storeRoot, state);
+    return { ok: true, comment };
+  });
+}
+async function deleteReviewComment(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: false, remainingCount: 0 };
+    }
+    if (options.clearAll) {
+      state.comments = [];
+    } else if (options.commentId) {
+      state.comments = state.comments.filter((c) => c.id !== options.commentId);
+    }
+    await writeWorkspaceState(storeRoot, state);
+    return { ok: true, remainingCount: state.comments.length };
+  });
+}
+async function clearWorkspaceHistory(options) {
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  return withWorkspaceLock(options.workspaceId, async () => {
+    const state = await readWorkspaceState(storeRoot, options.workspaceId);
+    if (!state) {
+      return { ok: true };
+    }
+    if (options.onlyResolved) {
+      for (const [relPath, file] of Object.entries(state.files)) {
+        if (file.status !== "pending") {
+          delete state.files[relPath];
+        }
+      }
+      const activeBatchIds = /* @__PURE__ */ new Set();
+      for (const file of Object.values(state.files)) {
+        for (const id of file.batchIds) activeBatchIds.add(id);
+      }
+      state.batches = state.batches.filter((b) => activeBatchIds.has(b.batchId));
+    } else {
+      state.files = {};
+      state.batches = [];
+      state.comments = [];
+    }
+    await writeWorkspaceState(storeRoot, state);
+    await pruneStorageIfNeeded(storeRoot, getMaxStoreBytes(env));
+    return { ok: true };
+  });
+}
+async function computeDirSizeBytes(dir) {
+  let total = 0;
+  let entries;
+  try {
+    entries = await fs6.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    const full = path6.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      total += await computeDirSizeBytes(full);
+    } else if (entry.isFile()) {
+      try {
+        const st = await fs6.stat(full);
+        total += st.size;
+      } catch {
+      }
+    }
+  }
+  return total;
+}
+function collectReferencedBlobs(state) {
+  const refs = /* @__PURE__ */ new Set();
+  for (const file of Object.values(state.files)) {
+    if (file.baselineBlob) refs.add(file.baselineBlob);
+    if (file.lastAfterBlob) refs.add(file.lastAfterBlob);
+  }
+  for (const batch of state.batches) {
+    for (const f of batch.files) {
+      if (f.beforeBlob) refs.add(f.beforeBlob);
+      if (f.afterBlob) refs.add(f.afterBlob);
+    }
+  }
+  return refs;
+}
+async function removeUnreferencedBlobs(storeRoot, state) {
+  const refs = collectReferencedBlobs(state);
+  const blobsDir = workspaceBlobsDir(storeRoot, state.workspaceId);
+  let files;
+  try {
+    files = await fs6.readdir(blobsDir);
+  } catch {
+    return;
+  }
+  for (const name of files) {
+    if (!name.endsWith(".bin")) continue;
+    const hash = name.slice(0, -4);
+    if (!refs.has(hash)) {
+      try {
+        await fs6.unlink(path6.join(blobsDir, name));
+      } catch {
+      }
+    }
+  }
+}
+async function pruneStorageIfNeeded(storeRoot, maxBytes) {
+  const wsParent = path6.join(storeRoot, "workspaces");
+  let wsIds;
+  try {
+    wsIds = await fs6.readdir(wsParent);
+  } catch {
+    return;
+  }
+  const states = [];
+  for (const id of wsIds) {
+    const st = await readWorkspaceState(storeRoot, id);
+    if (st) {
+      await removeUnreferencedBlobs(storeRoot, st);
+      states.push(st);
+    }
+  }
+  let totalBytes = await computeDirSizeBytes(wsParent);
+  if (totalBytes <= maxBytes) {
+    return;
+  }
+  states.sort((a, b) => a.updatedAt - b.updatedAt);
+  for (const st of states) {
+    if (totalBytes <= maxBytes) break;
+    let changed = false;
+    for (const [relPath, file] of Object.entries(st.files)) {
+      if (file.status !== "pending") {
+        delete st.files[relPath];
+        changed = true;
+      }
+    }
+    if (st.batches.length > 5) {
+      st.batches = st.batches.slice(st.batches.length - 5);
+      changed = true;
+    }
+    if (changed) {
+      await writeWorkspaceState(storeRoot, st);
+      await removeUnreferencedBlobs(storeRoot, st);
+      totalBytes = await computeDirSizeBytes(wsParent);
+    }
+  }
+}
+
 // src/tools/apply-edits.ts
 function computeLineStarts(text) {
   const starts = [0];
@@ -6466,7 +7973,7 @@ function countLines(text) {
 }
 var OVERWRITE_HEADER_PEEK_BYTES = 8192;
 async function readFileHeaderBytes(filePath, maxBytes = OVERWRITE_HEADER_PEEK_BYTES) {
-  const fh = await fs5.open(filePath, "r");
+  const fh = await fs7.open(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
@@ -6493,7 +8000,7 @@ async function readOverwriteOriginal(writeTargetPath, size, relPath) {
       return { ok: false, error: nonTextErr2 };
     }
   }
-  const buffer = await fs5.readFile(writeTargetPath);
+  const buffer = await fs7.readFile(writeTargetPath);
   const nonTextErr = classifyNonTextOverwriteBuffer(buffer, relPath);
   if (nonTextErr) {
     return { ok: false, error: nonTextErr };
@@ -6515,7 +8022,7 @@ function isGitInternalPath(filePath, platform = process.platform) {
   return false;
 }
 function isPathWithinDir(targetPath, baseDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path5.win32 : path5.posix;
+  const pathMod = platform === "win32" ? path7.win32 : path7.posix;
   const normBase = platform === "win32" ? pathMod.resolve(baseDir).toLowerCase() : pathMod.resolve(baseDir);
   const normTarget = platform === "win32" ? pathMod.resolve(targetPath).toLowerCase() : pathMod.resolve(targetPath);
   const rel = pathMod.relative(normBase, normTarget);
@@ -6541,20 +8048,20 @@ function isOutsideCwdWriteAllowed(env = process.env) {
 }
 async function canonicalizeTargetPath(absPath) {
   try {
-    return await fs5.realpath(absPath);
+    return await fs7.realpath(absPath);
   } catch {
     const trailingSegments = [];
     let current = absPath;
     while (true) {
-      const parent = path5.dirname(current);
+      const parent = path7.dirname(current);
       if (parent === current) {
         return absPath;
       }
-      trailingSegments.push(path5.basename(current));
+      trailingSegments.push(path7.basename(current));
       current = parent;
       try {
-        const realAncestor = await fs5.realpath(current);
-        return path5.join(realAncestor, ...trailingSegments.reverse());
+        const realAncestor = await fs7.realpath(current);
+        return path7.join(realAncestor, ...trailingSegments.reverse());
       } catch {
       }
     }
@@ -6562,17 +8069,17 @@ async function canonicalizeTargetPath(absPath) {
 }
 async function findMissingAncestorDirs(dir) {
   const missing = [];
-  let current = path5.resolve(dir);
+  let current = path7.resolve(dir);
   while (true) {
     try {
-      await fs5.lstat(current);
+      await fs7.lstat(current);
       break;
     } catch (err) {
       if (err?.code !== "ENOENT") {
         break;
       }
       missing.push(current);
-      const parent = path5.dirname(current);
+      const parent = path7.dirname(current);
       if (parent === current) break;
       current = parent;
     }
@@ -6591,17 +8098,17 @@ async function commitPlannedWrites(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const current = await fs5.lstat(target).catch((err) => {
+      const current = await fs7.lstat(target).catch((err) => {
         if (err.code === "ENOENT") return null;
         throw err;
       });
       let matches = false;
       if (plan.originalSymlinkTarget !== null && plan.originalSymlinkTarget !== void 0) {
-        matches = current?.isSymbolicLink() === true && await fs5.readlink(target) === plan.originalSymlinkTarget;
+        matches = current?.isSymbolicLink() === true && await fs7.readlink(target) === plan.originalSymlinkTarget;
       } else if (!plan.existed) {
         matches = current === null;
       } else if (current?.isFile() && plan.originalBuffer !== null) {
-        matches = current.size === plan.originalBuffer.length && (await fs5.readFile(target)).equals(plan.originalBuffer);
+        matches = current.size === plan.originalBuffer.length && (await fs7.readFile(target)).equals(plan.originalBuffer);
       }
       if (!matches) {
         throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
@@ -6620,7 +8127,7 @@ async function writePlannedFiles(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const dir = path5.dirname(target);
+      const dir = path7.dirname(target);
       const missingDirs = await findMissingAncestorDirs(dir);
       for (let i = missingDirs.length - 1; i >= 0; i--) {
         const d = missingDirs[i];
@@ -6629,43 +8136,43 @@ async function writePlannedFiles(plans) {
           createdDirs.push(d);
         }
       }
-      await fs5.mkdir(dir, { recursive: true });
-      const tmpPath = path5.join(
+      await fs7.mkdir(dir, { recursive: true });
+      const tmpPath = path7.join(
         dir,
         `.agy-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       );
       try {
-        await fs5.writeFile(tmpPath, plan.newContent, "utf8");
+        await fs7.writeFile(tmpPath, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
-          await fs5.chmod(tmpPath, plan.originalMode);
+          await fs7.chmod(tmpPath, plan.originalMode);
         }
       } catch (tmpErr) {
         try {
-          await fs5.unlink(tmpPath);
+          await fs7.unlink(tmpPath);
         } catch {
         }
         throw tmpErr;
       }
       try {
-        await fs5.rename(tmpPath, target);
+        await fs7.rename(tmpPath, target);
         written.push(plan);
       } catch (renameErr) {
         try {
-          await fs5.unlink(tmpPath);
+          await fs7.unlink(tmpPath);
         } catch {
         }
         if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
-            await fs5.unlink(target);
+            await fs7.unlink(target);
           } catch {
           }
         }
-        await fs5.writeFile(target, plan.newContent, "utf8");
+        await fs7.writeFile(target, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
           try {
-            await fs5.chmod(target, plan.originalMode);
+            await fs7.chmod(target, plan.originalMode);
           } catch {
           }
         }
@@ -6679,16 +8186,16 @@ async function writePlannedFiles(plans) {
       const target = item.writeTargetPath;
       try {
         if (item.originalSymlinkTarget) {
-          await fs5.unlink(target).catch(() => {
+          await fs7.unlink(target).catch(() => {
           });
-          await fs5.symlink(item.originalSymlinkTarget, target);
+          await fs7.symlink(item.originalSymlinkTarget, target);
         } else if (item.existed && item.originalBuffer !== null) {
-          await fs5.writeFile(target, item.originalBuffer);
+          await fs7.writeFile(target, item.originalBuffer);
           if (item.originalMode !== null && process.platform !== "win32") {
-            await fs5.chmod(target, item.originalMode);
+            await fs7.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs5.unlink(target).catch((unlinkErr) => {
+          await fs7.unlink(target).catch((unlinkErr) => {
             if (unlinkErr.code !== "ENOENT") throw unlinkErr;
           });
         }
@@ -6698,7 +8205,7 @@ async function writePlannedFiles(plans) {
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
-        await fs5.rmdir(createdDirs[i]);
+        await fs7.rmdir(createdDirs[i]);
       } catch (cleanupErr) {
         if (cleanupErr.code !== "ENOENT") {
           rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
@@ -7271,7 +8778,50 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
   }
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
-async function runApplyEdits(input) {
+async function recordCommittedReviewBatch(baseCwd, plans, summary, verifyStatus, env = process.env) {
+  if (env.AGY_FAST_REVIEW_APP === "0") {
+    return void 0;
+  }
+  const writes = [];
+  for (const p of plans) {
+    if (p.isNoOp) continue;
+    writes.push({
+      relPath: p.relPath,
+      absPath: p.writeTargetPath,
+      existed: p.existed,
+      created: p.created,
+      originalBuffer: p.originalBuffer,
+      originalMode: p.originalMode,
+      newBuffer: Buffer.from(p.newContent, "utf8"),
+      hunkCount: p.hunkCount,
+      lineDelta: p.lineDelta
+    });
+  }
+  if (writes.length === 0) {
+    return void 0;
+  }
+  try {
+    const rec = await recordApplyEditsBatch({
+      workspacePath: baseCwd,
+      writes,
+      summary,
+      ...verifyStatus ? { verifyStatus } : {},
+      env
+    });
+    return {
+      workspaceId: rec.workspaceId,
+      workspacePath: rec.workspacePath,
+      batchId: rec.batchId,
+      conversationId: rec.conversationId,
+      conversationTitle: rec.conversationTitle,
+      pendingCount: rec.pendingCount,
+      changedFiles: rec.changedFiles
+    };
+  } catch {
+    return void 0;
+  }
+}
+async function runApplyEdits(input, options = {}) {
   const parsedEdits = parseMaybeJsonArray(input?.edits);
   if (!parsedEdits.ok) {
     if (parsedEdits.kind === "corrupted_literal" || parsedEdits.kind === "wrong_type" && (typeof input?.edits === "boolean" || input?.edits === null)) {
@@ -7435,7 +8985,7 @@ async function runApplyEdits(input) {
       };
     }
     try {
-      const st = await fs5.stat(resolvedVerifyCwd);
+      const st = await fs7.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
         return {
           text: `Validation failed (0 files modified):
@@ -7466,7 +9016,7 @@ async function runApplyEdits(input) {
     }
     const absPath = resolvePath(entry.path, baseCwd);
     const writeTargetPath = await canonicalizeTargetPath(absPath);
-    const relPath = toPosixPath(path5.relative(baseCwd, absPath)) || path5.basename(absPath);
+    const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
@@ -7533,10 +9083,10 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       let originalMode = null;
       let originalSymlinkTarget = null;
       try {
-        const lst = await fs5.lstat(item.writeTargetPath);
+        const lst = await fs7.lstat(item.writeTargetPath);
         if (lst.isSymbolicLink()) {
           try {
-            const st = await fs5.stat(item.writeTargetPath);
+            const st = await fs7.stat(item.writeTargetPath);
             if (st.isDirectory()) {
               errors.push(`${item.relPath}: target path is a directory`);
               continue;
@@ -7568,7 +9118,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
                 );
                 continue;
               }
-              originalSymlinkTarget = await fs5.readlink(item.writeTargetPath);
+              originalSymlinkTarget = await fs7.readlink(item.writeTargetPath);
             } else {
               errors.push(
                 `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
@@ -7577,7 +9127,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
             }
           }
         } else {
-          const st = await fs5.stat(item.writeTargetPath);
+          const st = await fs7.stat(item.writeTargetPath);
           if (st.isDirectory()) {
             errors.push(`${item.relPath}: target path is a directory`);
             continue;
@@ -7751,7 +9301,9 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
+  const batchSummary = options.toolSummary?.trim() || (writtenCount === 1 ? `Edited ${plans.find((p) => !p.isNoOp)?.relPath ?? "1 file"}` : `Edited ${writtenCount} files`);
   if (bestEffort && errors.length > 0) {
+    const reviewPayload2 = !input.dryRun ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, void 0, options.env) : void 0;
     const totalFiles = mergedByPath.size;
     const failedFileCount = Math.max(1, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
@@ -7766,7 +9318,8 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
         verifySkipped: Boolean(!input.dryRun && validatedVerify),
         maxBytes: DEFAULT_INLINE_MAX_BYTES
       }),
-      isError: true
+      isError: true,
+      ...reviewPayload2 ? { structuredContent: reviewPayload2 } : {}
     };
   }
   const header = input.dryRun ? `Dry run validated ${plans.length} file(s) (0 files modified):` : noOpCount > 0 ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):` : `Applied edits to ${plans.length} file(s):`;
@@ -7938,11 +9491,20 @@ ${packedDiff}`;
         }
       }
     }
+    const reviewPayload2 = await recordCommittedReviewBatch(
+      baseCwd,
+      plans,
+      batchSummary,
+      status,
+      options.env
+    );
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
-      isError: false
+      isError: false,
+      ...reviewPayload2 ? { structuredContent: reviewPayload2 } : {}
     };
   }
+  const reviewPayload = !input.dryRun ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, void 0, options.env) : void 0;
   if (includeDiff) {
     const diffBlocks = plans.map((p) => p.diffText).filter((d) => Boolean(d));
     const appliedBytes = Buffer.byteLength(appliedFull, "utf8");
@@ -7954,21 +9516,23 @@ ${packedDiff}`;
           text: `${appliedFull}
 
 ${packedDiff}`,
-          isError: false
+          isError: false,
+          ...reviewPayload ? { structuredContent: reviewPayload } : {}
         };
       }
     }
   }
   return {
     text: truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES),
-    isError: false
+    isError: false,
+    ...reviewPayload ? { structuredContent: reviewPayload } : {}
   };
 }
 
 // src/tools/batch-search.ts
 import { isUtf8 as isUtf82 } from "node:buffer";
-import { promises as fs7 } from "node:fs";
-import path9 from "node:path";
+import { promises as fs9 } from "node:fs";
+import path11 from "node:path";
 
 // src/utils/fuzzy-match.ts
 function findContiguousIndex(haystack, needle) {
@@ -8118,8 +9682,8 @@ function rankFuzzyPaths(query, candidates, maxResults) {
 }
 
 // src/utils/smart-search.ts
-import { promises as fs6 } from "node:fs";
-import path6 from "node:path";
+import { promises as fs8 } from "node:fs";
+import path8 from "node:path";
 var SYMBOL_BUCKETS = ["definitions", "exports/imports", "usages", "tests/comments"];
 var MAX_ENCLOSING_FILES = 20;
 var MAX_ENCLOSING_CONCURRENCY = 6;
@@ -8173,7 +9737,7 @@ function createSymbolClassifier(symbol, caseSensitive = true) {
     if (!t || isCommentLine(t) || isTestFilePath(rel)) return "tests/comments";
     if (impExpRe.test(t)) return "exports/imports";
     if (defRes.some((re) => re.test(t)) || !isCtrl && bareMethodRe.test(t)) return "definitions";
-    if (C_EXTS.has(path6.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
+    if (C_EXTS.has(path8.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
     return "usages";
   };
 }
@@ -8427,10 +9991,10 @@ async function buildEnclosingSection(params) {
   const fileData = /* @__PURE__ */ new Map();
   await runWithConcurrency(filesToInspect, enclosingConcurrency, async ({ file }) => {
     try {
-      const abs = path6.resolve(baseCwd, file);
-      const st = await fs6.stat(abs);
+      const abs = path8.resolve(baseCwd, file);
+      const st = await fs8.stat(abs);
       if (!st.isFile() || st.size > MAX_FILE_BYTES) return;
-      const buf = await fs6.readFile(abs);
+      const buf = await fs8.readFile(abs);
       if (isLikelyBinary(buf)) return;
       const raw = buf.toString("utf8");
       const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
@@ -8505,10 +10069,10 @@ var REGEX_PREV_KEYWORDS = /* @__PURE__ */ new Set([
   "export",
   "default"
 ]);
-var isRegFile = (p) => fs6.stat(p).then((s) => s.isFile(), () => false);
+var isRegFile = (p) => fs8.stat(p).then((s) => s.isFile(), () => false);
 var isInsideDir2 = (root, cand) => {
-  const rel = path6.relative(root, cand);
-  return rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
+  const rel = path8.relative(root, cand);
+  return rel !== ".." && !rel.startsWith(`..${path8.sep}`) && !path8.isAbsolute(rel);
 };
 function stripCommentsPreservingStrings(content, allowRegexLiterals = true) {
   let out = "";
@@ -8680,13 +10244,13 @@ function stripCommentsPreservingStrings(content, allowRegexLiterals = true) {
 async function resolveLocalImport(spec, fromDir, cwd) {
   const cleaned = spec.trim().replace(/[?#].*$/, "");
   if (!cleaned) return null;
-  const base = path6.resolve(fromDir, cleaned);
+  const base = path8.resolve(fromDir, cleaned);
   if (!isInsideDir2(cwd, base)) return null;
   const cands = [base];
-  const ext = path6.extname(base).toLowerCase();
+  const ext = path8.extname(base).toLowerCase();
   if (ESM_MAP[ext]) for (const alt of ESM_MAP[ext]) cands.push(`${base.slice(0, -ext.length)}${alt}`);
   if (!EXT_CANDS.includes(ext)) for (const s of EXT_CANDS) cands.push(`${base}${s}`);
-  for (const idx of IDX_CANDS) cands.push(path6.join(base, idx));
+  for (const idx of IDX_CANDS) cands.push(path8.join(base, idx));
   for (const c of cands) if (isInsideDir2(cwd, c) && await isRegFile(c)) return c;
   return null;
 }
@@ -8719,19 +10283,19 @@ function extractRelativeSpecifiers(content, ext) {
 }
 async function findLocalImports(targetAbs, cwd) {
   try {
-    if ((await fs6.stat(targetAbs)).size > MAX_FILE_BYTES) return [];
-    const buf = await fs6.readFile(targetAbs);
+    if ((await fs8.stat(targetAbs)).size > MAX_FILE_BYTES) return [];
+    const buf = await fs8.readFile(targetAbs);
     if (isLikelyBinary(buf)) return [];
-    const specs = extractRelativeSpecifiers(buf.toString("utf8"), path6.extname(targetAbs).toLowerCase());
-    const resolved = await Promise.all(specs.map((s) => resolveLocalImport(s, path6.dirname(targetAbs), cwd)));
-    return [...new Set(resolved.filter((p) => Boolean(p && p !== targetAbs)).map((p) => toPosixPath(path6.relative(cwd, p))))].sort();
+    const specs = extractRelativeSpecifiers(buf.toString("utf8"), path8.extname(targetAbs).toLowerCase());
+    const resolved = await Promise.all(specs.map((s) => resolveLocalImport(s, path8.dirname(targetAbs), cwd)));
+    return [...new Set(resolved.filter((p) => Boolean(p && p !== targetAbs)).map((p) => toPosixPath(path8.relative(cwd, p))))].sort();
   } catch {
     return [];
   }
 }
 async function findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searchText) {
-  const stem = path6.posix.basename(relTarget, path6.posix.extname(relTarget));
-  const parent = path6.posix.basename(path6.posix.dirname(relTarget));
+  const stem = path8.posix.basename(relTarget, path8.posix.extname(relTarget));
+  const parent = path8.posix.basename(path8.posix.dirname(relTarget));
   const needle = (stem === "index" || stem === "__init__") && parent && parent !== "." ? parent : stem;
   if (!needle) return [];
   const files = await searchText(needle, searchRoot, 200).catch(() => []);
@@ -8739,7 +10303,7 @@ async function findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searc
   const importers = /* @__PURE__ */ new Set();
   await runWithConcurrency(files, 16, async (fm) => {
     if (fm.file === relTarget) return;
-    const fromDir = path6.dirname(path6.resolve(cwd, fm.file));
+    const fromDir = path8.dirname(path8.resolve(cwd, fm.file));
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       const t = line.text.trim();
@@ -8776,9 +10340,9 @@ async function findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searc
   return [...importers].sort();
 }
 async function findMatchingTests(relTarget, cwd) {
-  const dirRaw = path6.posix.dirname(relTarget);
+  const dirRaw = path8.posix.dirname(relTarget);
   const dir = dirRaw === "." ? "" : dirRaw;
-  const stem = path6.posix.basename(relTarget, path6.posix.extname(relTarget));
+  const stem = path8.posix.basename(relTarget, path8.posix.extname(relTarget));
   if (!stem) return [];
   const esc = escapeRegExp(stem);
   const stdRe = new RegExp(`^(?:${esc}\\.(?:test|spec)\\.[^.]+|test_${esc}\\.py|${esc}_test\\.go)$`, "i");
@@ -8800,7 +10364,7 @@ async function findMatchingTests(relTarget, cwd) {
   const found = /* @__PURE__ */ new Set();
   const scan = async (relDir, re) => {
     try {
-      const ents = await fs6.readdir(relDir ? path6.resolve(cwd, relDir) : cwd, { withFileTypes: true });
+      const ents = await fs8.readdir(relDir ? path8.resolve(cwd, relDir) : cwd, { withFileTypes: true });
       const subs = [];
       for (const e of ents) {
         if (e.isFile() && re.test(e.name)) {
@@ -8871,7 +10435,7 @@ async function findGitCoChanges(relTarget, cwd, remainingMs) {
   const out = [];
   for (const [f, cnt] of [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     if (out.length >= 5) break;
-    const abs = path6.resolve(cwd, f);
+    const abs = path8.resolve(cwd, f);
     if (isInsideDir2(cwd, abs) && await isRegFile(abs)) out.push(`${f} (${cnt}/${chunks.length})`);
   }
   return out;
@@ -8882,16 +10446,16 @@ async function runRelatedQuery(params) {
   if (!trimmed) throw new Error("Related query 'pattern' must be a non-empty file path");
   let targetAbs = resolvePath(trimmed, baseCwd), cwd = baseCwd;
   if (!isInsideDir2(cwd, targetAbs)) {
-    const [rc, rt] = await Promise.all([fs6.realpath(baseCwd), fs6.realpath(targetAbs)]).catch(() => ["", ""]);
+    const [rc, rt] = await Promise.all([fs8.realpath(baseCwd), fs8.realpath(targetAbs)]).catch(() => ["", ""]);
     if (!rc || !rt) throw new Error(`Target file does not exist or is outside cwd: ${trimmed}`);
     if (!isInsideDir2(rc, rt)) throw new Error(`Target file must be inside cwd: ${trimmed}`);
     cwd = rc;
     targetAbs = rt;
   }
-  const stat = await fs6.stat(targetAbs).catch(() => null);
+  const stat = await fs8.stat(targetAbs).catch(() => null);
   if (!stat) throw new Error(`Target file does not exist: ${trimmed}`);
   if (!stat.isFile()) throw new Error(`Target path is a directory, expected a file: ${trimmed}`);
-  const relTarget = toPosixPath(path6.relative(cwd, targetAbs));
+  const relTarget = toPosixPath(path8.relative(cwd, targetAbs));
   const [imports, importedBy, tests, coChanges] = await Promise.all([
     findLocalImports(targetAbs, cwd),
     findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searchText),
@@ -8943,7 +10507,7 @@ async function runRelatedQuery(params) {
 }
 
 // src/tools/outliners/index.ts
-import path8 from "node:path";
+import path10 from "node:path";
 
 // src/tools/outliners/c-like.ts
 function isSpaceCode(code) {
@@ -13797,7 +15361,7 @@ function extractPythonSymbols(lines) {
 }
 
 // src/tools/outliners/skeleton.ts
-import path7 from "node:path";
+import path9 from "node:path";
 var SKELETON_EXT_MAP = {
   ".ts": "ts",
   ".tsx": "ts",
@@ -14441,7 +16005,7 @@ function findConstRhsDelimiter(line) {
   return null;
 }
 function buildSkeletonSection(relPath, extPath, lines, symbols, headerSuffix = "") {
-  const lang = SKELETON_EXT_MAP[path7.extname(extPath).toLowerCase()] ?? null;
+  const lang = SKELETON_EXT_MAP[path9.extname(extPath).toLowerCase()] ?? null;
   if (!lang) return formatStandardOutlineSection(relPath, lines, symbols, headerSuffix);
   const extraConsts = lang === "ts" ? scanTopLevelExportedConsts(lines, symbols) : [];
   if (symbols.length === 0 && extraConsts.length === 0) {
@@ -15676,8 +17240,8 @@ function cLikeDialectForExt(ext) {
   }
 }
 function extractSymbolsFromLines(filePath, lines) {
-  const base = path8.basename(filePath).toLowerCase();
-  const ext = path8.extname(filePath).toLowerCase();
+  const base = path10.basename(filePath).toLowerCase();
+  const ext = path10.extname(filePath).toLowerCase();
   if (base === "dockerfile" || base.startsWith("dockerfile.") || base === "containerfile" || base.startsWith("containerfile.") || ext === ".dockerfile" || ext === ".containerfile") {
     return extractDockerfileSymbols(lines);
   }
@@ -16297,7 +17861,7 @@ function resolveFileTypeGlobs(fileType) {
 }
 function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path9.basename(file)));
+  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path11.basename(file)));
 }
 function formatMatchedFileHeader(fm) {
   return fm.encoding === "gb18030" ? `${fm.file} [encoding: gb18030 (read-only)]` : fm.file;
@@ -16506,7 +18070,7 @@ function patternTargetsHiddenPath(raw) {
   return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
 }
 function shouldIncludeHidden(searchRoot, baseCwd, ...patterns) {
-  const relSearchRoot = toPosixPath(path9.relative(baseCwd, searchRoot));
+  const relSearchRoot = toPosixPath(path11.relative(baseCwd, searchRoot));
   if (patternTargetsHiddenPath(relSearchRoot)) return true;
   return patterns.some((p) => patternTargetsHiddenPath(p));
 }
@@ -16605,7 +18169,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs7.stat(searchRoot);
+  const fileStat = await fs9.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -16619,12 +18183,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
       const rawGlob = negated ? query.glob.slice(1) : query.glob;
       const globRe = globToRegExp(rawGlob);
       const relPosix = relativeFile(baseCwd, searchRoot);
-      const matched = globRe.test(relPosix) || globRe.test(path9.basename(searchRoot));
+      const matched = globRe.test(relPosix) || globRe.test(path11.basename(searchRoot));
       if (negated ? matched : !matched) {
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs7.open(searchRoot, "r");
+    const fh = await fs9.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -16654,10 +18218,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
   }
-  const relNative = path9.relative(baseCwd, searchRoot);
+  const relNative = path11.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
-  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path9.isAbsolute(relRoot);
-  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path9.sep}-` : relNative : searchRoot;
+  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path11.isAbsolute(relRoot);
+  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path11.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   for (const dir of DEFAULT_IGNORE_DIRS) {
@@ -16820,9 +18384,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
     }
   }
   const toRgArgPath = (rawFile) => {
-    const rel = path9.relative(baseCwd, path9.resolve(baseCwd, rawFile));
-    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path9.sep}`) && !path9.isAbsolute(rel) ? rel : rawFile;
-    return chosenPath === "-" ? `.${path9.sep}-` : chosenPath;
+    const rel = path11.relative(baseCwd, path11.resolve(baseCwd, rawFile));
+    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path11.sep}`) && !path11.isAbsolute(rel) ? rel : rawFile;
+    return chosenPath === "-" ? `.${path11.sep}-` : chosenPath;
   };
   const rgChunks = [];
   let currentChunk = [];
@@ -17091,13 +18655,13 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs7.stat(searchRoot);
+  const stat = await fs9.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
   let permissionDeniedCount = 0;
   if (stat.isFile()) {
-    const relPosix = toPosixPath(path9.relative(baseCwd, searchRoot)) || path9.basename(searchRoot);
+    const relPosix = toPosixPath(path11.relative(baseCwd, searchRoot)) || path11.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix, true) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
@@ -17131,12 +18695,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.permissionDeniedCount) {
       permissionDeniedCount += walked.permissionDeniedCount;
     }
-    const rootRel = toPosixPath(path9.relative(baseCwd, searchRoot));
+    const rootRel = toPosixPath(path11.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path9.isAbsolute(rootRel)
+      rootRel === "" || !rootRel.startsWith("..") && !path11.isAbsolute(rootRel)
     );
     targetFiles = walked.files.map((rel) => {
-      const abs = path9.join(searchRoot, rel);
+      const abs = path11.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
@@ -17208,9 +18772,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs7.stat(absFile);
+          const st = await fs9.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs7.readFile(absFile);
+          const buf = await fs9.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) {
             if (patternIsAscii || isUtf82(buf)) return null;
@@ -17359,13 +18923,13 @@ function buildGlobFallbackPlan(pattern) {
   return null;
 }
 async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sortBy, notePrefix) {
-  const relPrefix = toPosixPath(path9.relative(baseCwd, searchRoot));
+  const relPrefix = toPosixPath(path11.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   if (sortBy === "mtime") {
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs7.lstat(path9.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs9.lstat(path11.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -17405,8 +18969,8 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
   if (isFileTarget) {
     if (!matchesType(searchRoot)) return "(no files matched)";
-    const rel = toPosixPath(path9.relative(baseCwd, searchRoot)) || path9.basename(searchRoot);
-    const base = path9.basename(searchRoot);
+    const rel = toPosixPath(path11.relative(baseCwd, searchRoot)) || path11.basename(searchRoot);
+    const base = path11.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
     if (matched) return rel;
     const fallback2 = buildGlobFallbackPlan(pattern);
@@ -17479,7 +19043,7 @@ ${rel}` : fallback2.emptyMessage;
   return "(no files matched)";
 }
 function relativeFile(baseCwd, file) {
-  return toPosixPath(path9.relative(baseCwd, path9.resolve(baseCwd, file))) || path9.basename(file);
+  return toPosixPath(path11.relative(baseCwd, path11.resolve(baseCwd, file))) || path11.basename(file);
 }
 async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
@@ -17508,7 +19072,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache
   });
-  const candidates = walked.files.map((file) => relativeFile(baseCwd, path9.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
+  const candidates = walked.files.map((file) => relativeFile(baseCwd, path11.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -18268,12 +19832,12 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs7.stat(searchRoot);
+      targetStat = await fs9.stat(searchRoot);
     } catch {
       throw new Error(`Path does not exist: ${query.path || baseCwd}`);
     }
     if (query.type === "git") {
-      const gitCwd = targetStat.isFile() ? path9.dirname(searchRoot) : searchRoot;
+      const gitCwd = targetStat.isFile() ? path11.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
       return { header, text: `${header}
 ${out}` };
@@ -18523,7 +20087,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs7.stat(baseCwd);
+    const st = await fs9.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -18696,7 +20260,7 @@ function clampInt(val, min, max, fallback = min) {
 }
 
 // src/tools/read-slices.ts
-import path10 from "node:path";
+import path12 from "node:path";
 
 // src/utils/symbol-shorthand.ts
 function splitSymbolShorthandSpec(raw) {
@@ -19331,7 +20895,7 @@ async function runReadSlices(input, outlineMode = "outline") {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path10.relative(baseCwd, absPath)) || path10.basename(absPath);
+        const relPath = toPosixPath(path12.relative(baseCwd, absPath)) || path12.basename(absPath);
         try {
           const { lines, encoding } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
@@ -19362,7 +20926,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path10.relative(baseCwd, absPath)) || path10.basename(absPath);
+        const relPath = toPosixPath(path12.relative(baseCwd, absPath)) || path12.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -19467,7 +21031,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
     const symbolResults = await Promise.all(
       symbolRequests.map(async (req) => {
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path10.relative(baseCwd, absPath)) || path10.basename(absPath);
+        const relPath = toPosixPath(path12.relative(baseCwd, absPath)) || path12.basename(absPath);
         try {
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
@@ -19752,7 +21316,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs8 } from "node:fs";
+import { promises as fs10 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -19963,7 +21527,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs8.stat(baseCwd);
+    const st = await fs10.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -20005,7 +21569,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs8.stat(cmdCwd);
+        const st = await fs10.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -21599,19 +23163,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs9.access(resolvedFile);
+          await fs11.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs9.access(fallbackFile);
+              await fs11.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs9.stat(resolvedFile);
+      const preStat = await fs11.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -21620,7 +23184,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs9.open(resolvedFile, "r");
+        fh = await fs11.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -21873,8 +23437,8 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs13 from "node:fs";
-import path14 from "node:path";
+import fs15 from "node:fs";
+import path16 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -21891,6 +23455,7 @@ var MAX_KNOWN_ROOTS_IDS = 64;
 var MAX_FRAME_BYTES = 64 * 1024 * 1024;
 var McpStdioServer = class {
   tools = /* @__PURE__ */ new Map();
+  resources = /* @__PURE__ */ new Map();
   serverName;
   serverVersion;
   inFlight = 0;
@@ -22030,6 +23595,9 @@ var McpStdioServer = class {
     const name = typeof definition === "function" ? definition().name : definition.name;
     this.tools.set(name, { definition, handler });
   }
+  registerResource(definition, handler) {
+    this.resources.set(definition.uri, { definition, handler });
+  }
   async handleMessage(raw, useContentLength = false) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return {
@@ -22103,14 +23671,18 @@ var McpStdioServer = class {
         this.onInitialize?.({ clientInfo, protocolVersion });
       } catch {
       }
+      const serverCapabilities = {
+        tools: {}
+      };
+      if (this.resources.size > 0) {
+        serverCapabilities.resources = {};
+      }
       return {
         jsonrpc: "2.0",
         id,
         result: {
           protocolVersion,
-          capabilities: {
-            tools: {}
-          },
+          capabilities: serverCapabilities,
           serverInfo: {
             name: this.serverName,
             version: this.serverVersion
@@ -22128,7 +23700,34 @@ var McpStdioServer = class {
       return { jsonrpc: "2.0", id, result: { tools: definitions } };
     }
     if (method === "resources/list") {
-      return { jsonrpc: "2.0", id, result: { resources: [] } };
+      const resources = [...this.resources.values()].map((r) => r.definition);
+      return { jsonrpc: "2.0", id, result: { resources } };
+    }
+    if (method === "resources/read") {
+      const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+      const resource = this.resources.get(uri);
+      if (!resource) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32002, message: `Resource not found: ${uri}` }
+        };
+      }
+      try {
+        const content = await resource.handler();
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: { contents: [content] }
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: `Resource read error: ${message}` }
+        };
+      }
     }
     if (method === "resources/templates/list") {
       return { jsonrpc: "2.0", id, result: { resourceTemplates: [] } };
@@ -22197,13 +23796,20 @@ var McpStdioServer = class {
           await this.waitForRoots();
         }
         const res = await tool.handler(args);
+        const toolResult = {
+          content: [{ type: "text", text: res.text }],
+          isError: Boolean(res.isError)
+        };
+        if (res.structuredContent !== void 0) {
+          toolResult.structuredContent = res.structuredContent;
+        }
+        if (res._meta !== void 0) {
+          toolResult._meta = res._meta;
+        }
         return {
           jsonrpc: "2.0",
           id,
-          result: {
-            content: [{ type: "text", text: res.text }],
-            isError: Boolean(res.isError)
-          }
+          result: toolResult
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -22516,111 +24122,15 @@ ${serialized}`);
 };
 
 // src/utils/mcp-cwd.ts
-import fs11 from "node:fs";
-import os4 from "node:os";
-import path12 from "node:path";
-
-// src/utils/session-workspace.ts
-import fs10 from "node:fs";
-import path11 from "node:path";
-
-// src/utils/snapshot.ts
-var SNAPSHOT_COLLAPSE_DIRS = /* @__PURE__ */ new Set([
-  "tmp",
-  "temp",
-  "output",
-  "outputs",
-  "artifacts",
-  "ssl",
-  "SSL",
-  "playwright-report",
-  "test-results",
-  "coverage",
-  "logs"
-]);
-var DEFAULT_IGNORE_DIRS_LOWER = new Set(
-  [...DEFAULT_IGNORE_DIRS].map((d) => d.toLowerCase())
-);
-var SNAPSHOT_COLLAPSE_DIRS_LOWER = new Set(
-  [...SNAPSHOT_COLLAPSE_DIRS].map((d) => d.toLowerCase())
-);
-var TIMEOUT_SENTINEL = Symbol("snapshot-timeout");
-var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
-  [
-    "docs",
-    "doc",
-    "assets",
-    "scripts",
-    "test",
-    "tests",
-    "fixtures",
-    "examples",
-    ...SNAPSHOT_COLLAPSE_DIRS
-  ].map((d) => d.toLowerCase())
-);
-
-// src/utils/session-workspace.ts
-function canonicalizeDirSync(dirPath) {
-  const resolved = path11.resolve(dirPath);
-  try {
-    return typeof fs10.realpathSync.native === "function" ? fs10.realpathSync.native(resolved) : fs10.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-function isSameOrSubdir(candidate, root) {
-  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
-  const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
-  const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path11.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path11.sep}`) && !path11.isAbsolute(rel);
-}
-function isInstalledPluginPath(dirPath) {
-  const posix = dirPath.replace(/\\/g, "/");
-  return /(?:^|\/)(?:\.gemini\/(?:config\/|antigravity[^/]*\/)?plugins|\.agents\/plugins)\/[^/]+(?:\/|$)/i.test(
-    posix
-  );
-}
-function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
-  const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path11.resolve(candidateDir);
-  const canonCandidate = canonicalizeDirSync(resolvedCandidate);
-  for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
-    if (typeof envRoot === "string" && envRoot.trim()) {
-      const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path11.resolve(trimmedEnvRoot);
-      const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
-      if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
-        if (!allowLinkedDevCheckout) {
-          return trimmedEnvRoot;
-        }
-        const isDevCheckout = fs10.existsSync(
-          path11.join(canonEnvRoot, "src", "mcp-server.ts")
-        );
-        if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
-          return trimmedEnvRoot;
-        }
-      }
-    }
-  }
-  const resolvedScriptRoot = path11.resolve(scriptPluginRoot);
-  const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
-  if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs10.existsSync(path11.join(canonScriptRoot, "plugin.json")) && !fs10.existsSync(path11.join(canonScriptRoot, "src", "mcp-server.ts"));
-    if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
-      return scriptPluginRoot;
-    }
-  }
-  return null;
-}
-
-// src/utils/mcp-cwd.ts
+import fs12 from "node:fs";
+import os5 from "node:os";
+import path13 from "node:path";
 function isExplicitAbsolutePath(trimmed, platform = process.platform) {
   if (!trimmed) return false;
   if (platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
   }
-  return path12.posix.isAbsolute(trimmed);
+  return path13.posix.isAbsolute(trimmed);
 }
 function isExplicitAbsoluteOrHomePath(raw, platform = process.platform) {
   if (typeof raw !== "string") return false;
@@ -22636,7 +24146,7 @@ function isSameDir(a, b, platform = process.platform) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
   const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
@@ -22644,7 +24154,7 @@ function isSameOrWithinDir(targetPath, containerDir, platform = process.platform
   return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
 }
 function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
   if (pathMod.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
@@ -22653,7 +24163,7 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isExplicitAbsolutePath(h, platform));
   if (homes.length === 0 && env === process.env && platform === process.platform) {
     try {
-      const osHome = os4.homedir();
+      const osHome = os5.homedir();
       if (isExplicitAbsolutePath(osHome, platform)) homes.push(osHome);
     } catch {
     }
@@ -22671,14 +24181,14 @@ function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
   return null;
 }
 function expandHomeIfNeeded(rawPath, env = process.env, platform = process.platform) {
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
     let home = (platform === "win32" ? env.USERPROFILE?.trim() || driveHome || env.HOME?.trim() : env.HOME?.trim() || env.USERPROFILE?.trim()) || "";
     if (!home) {
       try {
-        home = os4.homedir().trim();
+        home = os5.homedir().trim();
       } catch {
         home = "";
       }
@@ -22716,11 +24226,11 @@ function parseArrayOrJsonString(raw, allowBareString = false) {
   return null;
 }
 function nearestExistingDirSync(targetPath, platform = process.platform) {
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
-      const st = fs11.statSync(cur);
+      const st = fs12.statSync(cur);
       if (st.isDirectory()) return cur;
     } catch {
     }
@@ -22732,7 +24242,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
 }
 function commonAncestorPath(dirs, platform) {
   if (dirs.length === 0) return null;
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   const caseInsensitive = platform === "win32" || platform === "darwin";
   const splitSegments = (dir) => {
     const resolved = pathMod.resolve(dir);
@@ -22780,7 +24290,7 @@ var PROJECT_ROOT_MANIFESTS = [
   ".svn"
 ];
 function inferProjectRootSync(targetPath, env, platform) {
-  const pathMod = platform === "win32" ? path12.win32 : path12.posix;
+  const pathMod = platform === "win32" ? path13.win32 : path13.posix;
   const startDir = nearestExistingDirSync(targetPath, platform);
   if (!startDir || detectNonWorkspaceCwd(env, startDir, platform) !== null) return null;
   let cur = startDir;
@@ -22788,12 +24298,12 @@ function inferProjectRootSync(targetPath, env, platform) {
   for (let depth = 0; depth < 32; depth++) {
     if (detectNonWorkspaceCwd(env, cur, platform) !== null) break;
     try {
-      if (fs11.existsSync(pathMod.join(cur, ".git"))) {
+      if (fs12.existsSync(pathMod.join(cur, ".git"))) {
         return cur;
       }
       if (!nearestManifestDir) {
         for (const manifest of PROJECT_ROOT_MANIFESTS) {
-          if (fs11.existsSync(pathMod.join(cur, manifest))) {
+          if (fs12.existsSync(pathMod.join(cur, manifest))) {
             nearestManifestDir = cur;
             break;
           }
@@ -22940,9 +24450,9 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 }
 
 // src/utils/host-compat.ts
-import fs12 from "node:fs";
-import os5 from "node:os";
-import path13 from "node:path";
+import fs13 from "node:fs";
+import os6 from "node:os";
+import path14 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -23211,13 +24721,13 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 }
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os5.homedir() : env.HOME || env.USERPROFILE || os5.homedir();
-  const cacheDir = custom ? path13.resolve(custom) : path13.join(home, ".gemini", "cache", "agy-fast");
-  return path13.join(cacheDir, "config.json");
+  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os6.homedir() : env.HOME || env.USERPROFILE || os6.homedir();
+  const cacheDir = custom ? path14.resolve(custom) : path14.join(home, ".gemini", "cache", "agy-fast");
+  return path14.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs12.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs13.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -23225,10 +24735,381 @@ function readSavedEditsFormatSync(env = process.env) {
   }
 }
 
+// src/tools/review-tools.ts
+import { promises as fs14 } from "node:fs";
+import path15 from "node:path";
+var REVIEW_APP_URI = "ui://agy-fast/review.html";
+var REVIEW_APP_MIME = "text/html;profile=mcp-app";
+var OPEN_REVIEW_UI_META = {
+  ui: { resourceUri: REVIEW_APP_URI },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "agy-fast Review (MCP)" },
+      { type: "global", title: "agy-fast Review" }
+    ]
+  }
+};
+var APP_ONLY_META = {
+  ui: { visibility: ["app"] }
+};
+function jsonAppResult(data, isError = false) {
+  return {
+    text: JSON.stringify(data),
+    structuredContent: data,
+    isError
+  };
+}
+async function buildReviewLaunchResult(cwdCandidate, env) {
+  const workspaces = await listTrackedWorkspaces(env);
+  let targetWs = cwdCandidate ? workspaces.find((w) => w.workspaceId === computeWorkspaceId(cwdCandidate)) : void 0;
+  if (!targetWs) {
+    targetWs = workspaces[0];
+  }
+  const summaryText = targetWs ? `Opened agy-fast Review for ${targetWs.workspacePath} (${targetWs.pendingCount} pending file(s)).` : "Opened agy-fast Review (no tracked edits yet).";
+  return {
+    text: summaryText,
+    isError: false,
+    structuredContent: {
+      ...targetWs ? {
+        workspaceId: targetWs.workspaceId,
+        workspacePath: targetWs.workspacePath,
+        pendingCount: targetWs.pendingCount
+      } : {},
+      workspacesCount: workspaces.length
+    }
+  };
+}
+function registerReviewApp(server, options) {
+  const { pluginRoot, env, getDefaultCwd } = options;
+  server.registerResource(
+    {
+      uri: REVIEW_APP_URI,
+      name: "agy-fast Review",
+      description: "Interactive diff review, hunk revert, and inline comment panel for apply_edits.",
+      mimeType: REVIEW_APP_MIME,
+      _meta: {
+        ui: {
+          prefersBorder: false
+        }
+      }
+    },
+    async () => {
+      const overridePath = env.AGY_FAST_REVIEW_HTML?.trim();
+      const htmlPath = overridePath ? path15.resolve(overridePath) : path15.join(pluginRoot, "dist", "review-app.html");
+      try {
+        const html = await fs14.readFile(htmlPath, "utf8");
+        return {
+          uri: REVIEW_APP_URI,
+          mimeType: REVIEW_APP_MIME,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false
+            }
+          }
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          uri: REVIEW_APP_URI,
+          mimeType: REVIEW_APP_MIME,
+          text: `<!DOCTYPE html><html><body style="font-family:sans-serif;padding:16px;"><h3>agy-fast Review UI bundle not found</h3><p>Expected: <code>${htmlPath}</code></p><pre>${msg}</pre><p>Run <code>npm run build</code> in the agy-fast plugin directory.</p></body></html>`
+        };
+      }
+    }
+  );
+  server.registerTool(
+    {
+      name: "open_review",
+      title: "agy-fast Review",
+      description: "Open the agy-fast interactive diff review panel.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" }
+        }
+      },
+      _meta: OPEN_REVIEW_UI_META
+    },
+    async (args) => {
+      const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : void 0;
+      return buildReviewLaunchResult(cwdArg ?? getDefaultCwd(), env);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_list_workspaces",
+      description: "List tracked workspaces for the Review MCP App.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: APP_ONLY_META
+    },
+    async () => {
+      const workspaces = await listTrackedWorkspaces(env);
+      return jsonAppResult({ workspaces });
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_get_state",
+      description: "Get tracked files, batches, and comments for a workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" }
+        },
+        required: ["workspaceId"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      if (!workspaceId) return jsonAppResult({ error: "workspaceId is required" }, true);
+      const state = await getWorkspaceStateView(workspaceId, env);
+      return jsonAppResult({ state });
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_get_diff",
+      description: "Compute conversation, cumulative, or batch diff hunks for a tracked file.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          relPath: { type: "string" },
+          mode: { type: "string", enum: ["conversation", "cumulative", "batch"] },
+          batchId: { type: "string" },
+          conversationId: { type: "string" },
+          contextLines: { type: "integer" }
+        },
+        required: ["workspaceId", "relPath"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPath = typeof args.relPath === "string" ? args.relPath : "";
+      if (!workspaceId || !relPath) {
+        return jsonAppResult({ error: "workspaceId and relPath are required" }, true);
+      }
+      const mode = args.mode === "batch" ? "batch" : args.mode === "conversation" ? "conversation" : "cumulative";
+      const batchId = typeof args.batchId === "string" ? args.batchId : void 0;
+      const conversationId = typeof args.conversationId === "string" ? args.conversationId : void 0;
+      const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
+      const diff = await getFileDiff({
+        workspaceId,
+        relPath,
+        mode,
+        ...batchId ? { batchId } : {},
+        ...conversationId ? { conversationId } : {},
+        contextLines,
+        env
+      });
+      return jsonAppResult({ diff });
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_revert_file",
+      description: "Revert a tracked file back to its pre-edit baseline.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          relPath: { type: "string" },
+          force: { type: "boolean" }
+        },
+        required: ["workspaceId", "relPath"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPath = typeof args.relPath === "string" ? args.relPath : "";
+      const force = Boolean(args.force);
+      const res = await revertTrackedFile({ workspaceId, relPath, force, env });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_revert_hunk",
+      description: "Revert a single diff hunk in a tracked file.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          relPath: { type: "string" },
+          hunkIndex: { type: "integer" },
+          expectedHeader: { type: "string" },
+          conversationId: { type: "string" },
+          contextLines: { type: "integer" }
+        },
+        required: ["workspaceId", "relPath", "hunkIndex"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPath = typeof args.relPath === "string" ? args.relPath : "";
+      const hunkIndex = typeof args.hunkIndex === "number" ? Math.trunc(args.hunkIndex) : -1;
+      const expectedHeader = typeof args.expectedHeader === "string" ? args.expectedHeader : void 0;
+      const conversationId = typeof args.conversationId === "string" ? args.conversationId : void 0;
+      const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
+      const res = await revertTrackedHunk({
+        workspaceId,
+        relPath,
+        hunkIndex,
+        ...expectedHeader ? { expectedHeader } : {},
+        ...conversationId ? { conversationId } : {},
+        contextLines,
+        env
+      });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_set_reviewed",
+      description: "Mark or unmark a file as reviewed.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          relPath: { type: "string" },
+          reviewed: { type: "boolean" }
+        },
+        required: ["workspaceId", "relPath", "reviewed"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPath = typeof args.relPath === "string" ? args.relPath : "";
+      const reviewed = Boolean(args.reviewed);
+      const res = await setFileReviewed({ workspaceId, relPath, reviewed, env });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_accept",
+      description: "Accept pending changes for one or all files and advance baseline.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          relPaths: { type: "array", items: { type: "string" } }
+        },
+        required: ["workspaceId"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPaths = Array.isArray(args.relPaths) ? args.relPaths.filter((p) => typeof p === "string") : void 0;
+      const res = await acceptTrackedFiles({ workspaceId, ...relPaths ? { relPaths } : {}, env });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_comment_upsert",
+      description: "Create or update an inline or file-level review comment.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          id: { type: "string" },
+          relPath: { type: "string" },
+          side: { type: "string", enum: ["new", "old", "file"] },
+          line: { type: "integer" },
+          endLine: { type: "integer" },
+          snippet: { type: "string" },
+          body: { type: "string" }
+        },
+        required: ["workspaceId", "relPath", "side", "body"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const relPath = typeof args.relPath === "string" ? args.relPath : "";
+      const side = args.side === "old" || args.side === "file" ? args.side : "new";
+      const line = typeof args.line === "number" ? Math.trunc(args.line) : null;
+      const endLine = typeof args.endLine === "number" ? Math.trunc(args.endLine) : line;
+      const snippet = typeof args.snippet === "string" ? args.snippet : "";
+      const body = typeof args.body === "string" ? args.body : "";
+      const id = typeof args.id === "string" ? args.id : void 0;
+      const res = await upsertReviewComment({
+        workspaceId,
+        ...id ? { id } : {},
+        relPath,
+        side,
+        line,
+        endLine,
+        snippet,
+        body,
+        env
+      });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_comment_delete",
+      description: "Delete one review comment or clear all comments for a workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          commentId: { type: "string" },
+          clearAll: { type: "boolean" }
+        },
+        required: ["workspaceId"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const commentId = typeof args.commentId === "string" ? args.commentId : void 0;
+      const clearAll = Boolean(args.clearAll);
+      const res = await deleteReviewComment({
+        workspaceId,
+        ...commentId ? { commentId } : {},
+        clearAll,
+        env
+      });
+      return jsonAppResult(res);
+    }
+  );
+  server.registerTool(
+    {
+      name: "review_clear_workspace",
+      description: "Clear resolved or all tracked review records for a workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspaceId: { type: "string" },
+          onlyResolved: { type: "boolean" }
+        },
+        required: ["workspaceId"]
+      },
+      _meta: APP_ONLY_META
+    },
+    async (args) => {
+      const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
+      const onlyResolved = Boolean(args.onlyResolved);
+      const res = await clearWorkspaceHistory({ workspaceId, onlyResolved, env });
+      return jsonAppResult(res);
+    }
+  );
+}
+
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.5";
-var DEFAULT_PLUGIN_ROOT = path14.resolve(
-  path14.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path16.resolve(
+  path16.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -23493,6 +25374,7 @@ function createAgyFastServer(options = {}) {
   const savedEditsFormat = options.configEditsFormat ?? readSavedEditsFormatSync(env);
   const selectedTools = options.tools !== void 0 ? normalizeProvidedTools(options.tools) : void 0;
   const shouldRegister = (name) => !selectedTools || selectedTools.has(name);
+  const reviewAppEnabled = shouldRegister("apply_edits") && env.AGY_FAST_REVIEW_APP !== "0";
   const schemaCompat = options.schemaCompat ?? parseSchemaCompatMode(env.AGY_FAST_SCHEMA_COMPAT) ?? "standard";
   const applySchemaCompat = (def) => schemaCompat === "minimal" ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) } : def;
   let hostCompat = resolveHostCompat({
@@ -23566,7 +25448,7 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path14.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path16.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -23600,7 +25482,10 @@ function createAgyFastServer(options = {}) {
         configEditsFormat: savedEditsFormat
       });
     },
-    shouldRequestRoots: (_toolName, args) => {
+    shouldRequestRoots: (toolName, args) => {
+      if (toolName.startsWith("review_")) {
+        return false;
+      }
       const rawCwd = args.cwd;
       if (rawCwd !== void 0 && rawCwd !== null && typeof rawCwd !== "string") {
         return false;
@@ -23612,7 +25497,7 @@ function createAgyFastServer(options = {}) {
       defaultCwd = void 0;
       for (const candidate of paths) {
         try {
-          if (fs13.statSync(candidate).isDirectory()) {
+          if (fs15.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }
@@ -23677,9 +25562,19 @@ function createAgyFastServer(options = {}) {
       async (args) => {
         const resolved = resolveToolArgs("apply_edits", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
-        return runApplyEdits(resolved.value);
+        return runApplyEdits(resolved.value, {
+          env,
+          toolSummary: typeof args.toolSummary === "string" ? args.toolSummary : void 0
+        });
       }
     );
+  }
+  if (reviewAppEnabled) {
+    registerReviewApp(server, {
+      pluginRoot: scriptPluginRoot,
+      env,
+      getDefaultCwd: () => defaultCwd
+    });
   }
   if (shouldRegister("read_slices")) {
     server.registerTool(

@@ -13,6 +13,7 @@ import {
   formatRuleLimitNotice,
 } from "./utils/snapshot.js";
 import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
+import { recordActiveConversationContext } from "./utils/review-store.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -24,6 +25,10 @@ import {
 } from "./utils/updater-core.js";
 
 interface SessionStartPayload {
+  conversationId?: string;
+  conversation_id?: string;
+  lastUserInput?: string;
+  last_user_input?: string;
   cwd?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
@@ -171,6 +176,30 @@ async function main(): Promise<void> {
     if (!workspaceDir) {
       writeAndExit("{}\n");
       return;
+    }
+
+    // Record active conversationId for this workspace so apply_edits can group edits by conversation.
+    if (process.env.AGY_FAST_REVIEW_APP !== "0") {
+      const convId =
+        (typeof payload.conversationId === "string" ? payload.conversationId : "") ||
+        (typeof payload.conversation_id === "string" ? payload.conversation_id : "");
+      if (convId.trim()) {
+        const lastInput =
+          (typeof payload.lastUserInput === "string" ? payload.lastUserInput : "") ||
+          (typeof payload.last_user_input === "string" ? payload.last_user_input : "");
+        const wsList = [
+          workspaceDir,
+          ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : []),
+          ...(Array.isArray(payload.workspace_paths) ? payload.workspace_paths : []),
+        ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+        await recordActiveConversationContext({
+          conversationId: convId.trim(),
+          ...(lastInput.trim() ? { lastUserInput: lastInput.trim() } : {}),
+          cwd: workspaceDir,
+          workspacePaths: wsList,
+          env: process.env,
+        }).catch(() => {});
+      }
     }
 
     const [snapshot, oversizedRuleFiles] = await Promise.all([

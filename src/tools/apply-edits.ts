@@ -37,6 +37,10 @@ import {
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  recordApplyEditsBatch,
+  type RecordedApplyWrite,
+} from "../utils/review-store.js";
 
 export interface EditHunk {
   target: string;
@@ -2212,9 +2216,70 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
 
+export interface RunApplyEditsOptions {
+  env?: NodeJS.ProcessEnv;
+  toolSummary?: string;
+}
+
+async function recordCommittedReviewBatch(
+  baseCwd: string,
+  plans: readonly PlannedWrite[],
+  summary: string,
+  verifyStatus?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Record<string, unknown> | undefined> {
+  if (env.AGY_FAST_REVIEW_APP === "0") {
+    return undefined;
+  }
+  const writes: RecordedApplyWrite[] = [];
+  for (const p of plans) {
+    if (p.isNoOp) continue;
+    writes.push({
+      relPath: p.relPath,
+      absPath: p.writeTargetPath,
+      existed: p.existed,
+      created: p.created,
+      originalBuffer: p.originalBuffer,
+      originalMode: p.originalMode,
+      newBuffer: Buffer.from(p.newContent, "utf8"),
+      hunkCount: p.hunkCount,
+      lineDelta: p.lineDelta,
+    });
+  }
+  if (writes.length === 0) {
+    return undefined;
+  }
+  try {
+    const rec = await recordApplyEditsBatch({
+      workspacePath: baseCwd,
+      writes,
+      summary,
+      ...(verifyStatus ? { verifyStatus } : {}),
+      env,
+    });
+    return {
+      workspaceId: rec.workspaceId,
+      workspacePath: rec.workspacePath,
+      batchId: rec.batchId,
+      conversationId: rec.conversationId,
+      conversationTitle: rec.conversationTitle,
+      pendingCount: rec.pendingCount,
+      changedFiles: rec.changedFiles,
+    };
+  } catch {
+    // Never fail an already-committed edit batch due to review-store I/O errors.
+    return undefined;
+  }
+}
+
 export async function runApplyEdits(
   input: ApplyEditsInput,
-): Promise<{ text: string; isError: boolean }> {
+  options: RunApplyEditsOptions = {},
+): Promise<{
+  text: string;
+  isError: boolean;
+  structuredContent?: Record<string, unknown>;
+}> {
   const parsedEdits = parseMaybeJsonArray(input?.edits);
   if (!parsedEdits.ok) {
     if (
@@ -2782,8 +2847,16 @@ export async function runApplyEdits(
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
+  const batchSummary =
+    options.toolSummary?.trim() ||
+    (writtenCount === 1
+      ? `Edited ${plans.find((p) => !p.isNoOp)?.relPath ?? "1 file"}`
+      : `Edited ${writtenCount} files`);
 
   if (bestEffort && errors.length > 0) {
+    const reviewPayload = !input.dryRun
+      ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, undefined, options.env)
+      : undefined;
     const totalFiles = mergedByPath.size;
     const failedFileCount = Math.max(1, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
@@ -2801,6 +2874,7 @@ export async function runApplyEdits(
         maxBytes: DEFAULT_INLINE_MAX_BYTES,
       }),
       isError: true,
+      ...(reviewPayload ? { structuredContent: reviewPayload } : {}),
     };
   }
 
@@ -3029,11 +3103,24 @@ export async function runApplyEdits(
       }
     }
 
+    const reviewPayload = await recordCommittedReviewBatch(
+      baseCwd,
+      plans,
+      batchSummary,
+      status,
+      options.env,
+    );
+
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
+      ...(reviewPayload ? { structuredContent: reviewPayload } : {}),
     };
   }
+
+  const reviewPayload = !input.dryRun
+    ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, undefined, options.env)
+    : undefined;
 
   if (includeDiff) {
     const diffBlocks = plans
@@ -3047,6 +3134,7 @@ export async function runApplyEdits(
         return {
           text: `${appliedFull}\n\n${packedDiff}`,
           isError: false,
+          ...(reviewPayload ? { structuredContent: reviewPayload } : {}),
         };
       }
     }
@@ -3055,5 +3143,6 @@ export async function runApplyEdits(
   return {
     text: truncateWithByteNotice(appliedFull, DEFAULT_INLINE_MAX_BYTES),
     isError: false,
+    ...(reviewPayload ? { structuredContent: reviewPayload } : {}),
   };
 }
