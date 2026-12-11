@@ -5781,10 +5781,6 @@ function resolveReviewStoreRoot(env = process.env) {
   if (explicit) {
     return path6.resolve(explicit);
   }
-  const pluginData = env.PLUGIN_DATA?.trim();
-  if (pluginData) {
-    return path6.join(path6.resolve(pluginData), "review-store");
-  }
   const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
   if (cacheDir) {
     return path6.join(path6.resolve(cacheDir), "review-store");
@@ -24765,6 +24761,11 @@ async function buildReviewLaunchResult(cwdCandidate, env) {
   if (!targetWs) {
     targetWs = workspaces[0];
   }
+  let latestConversationId;
+  if (targetWs) {
+    const wsView = await getWorkspaceStateView(targetWs.workspaceId, env);
+    latestConversationId = wsView?.conversations?.[0]?.conversationId;
+  }
   const summaryText = targetWs ? `Opened agy-fast Review for ${targetWs.workspacePath} (${targetWs.pendingCount} pending file(s)).` : "Opened agy-fast Review (no tracked edits yet).";
   return {
     text: summaryText,
@@ -24773,7 +24774,8 @@ async function buildReviewLaunchResult(cwdCandidate, env) {
       ...targetWs ? {
         workspaceId: targetWs.workspaceId,
         workspacePath: targetWs.workspacePath,
-        pendingCount: targetWs.pendingCount
+        pendingCount: targetWs.pendingCount,
+        ...latestConversationId ? { conversationId: latestConversationId } : {}
       } : {},
       workspacesCount: workspaces.length
     }

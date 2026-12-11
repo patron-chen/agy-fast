@@ -2223,10 +2223,6 @@ function resolveReviewStoreRoot(env = process.env) {
   if (explicit) {
     return path5.resolve(explicit);
   }
-  const pluginData = env.PLUGIN_DATA?.trim();
-  if (pluginData) {
-    return path5.join(path5.resolve(pluginData), "review-store");
-  }
   const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
   if (cacheDir) {
     return path5.join(path5.resolve(cacheDir), "review-store");

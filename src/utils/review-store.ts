@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -287,16 +288,13 @@ export function resolveReviewStoreRoot(env: NodeJS.ProcessEnv = process.env): st
   {
     return path.resolve(explicit);
   }
-  const pluginData = env.PLUGIN_DATA?.trim();
-  if (pluginData)
-  {
-    return path.join(path.resolve(pluginData), "review-store");
-  }
   const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
   if (cacheDir)
   {
     return path.join(path.resolve(cacheDir), "review-store");
   }
+  // Always unify on ~/.gemini/cache/agy-fast/review-store so MCP server, hooks, and Sidecar
+  // processes share the exact same store regardless of whether PLUGIN_DATA is injected.
   return path.join(os.homedir(), ".gemini", "cache", "agy-fast", "review-store");
 }
 
@@ -2642,6 +2640,200 @@ export async function stageNativeEditSnapshot(options: {
   {
     // Ignore maintenance failures.
   }
+}
+
+function tryReadGitHeadBlob(workspacePath: string, relPath: string): Buffer | null
+{
+  try
+  {
+    const posixRel = toPosixPath(relPath);
+    const out = execFileSync("git", ["show", `HEAD:${posixRel}`], {
+      cwd: workspacePath,
+      timeout: 1500,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    return Buffer.isBuffer(out) ? out : Buffer.from(out);
+  }
+  catch
+  {
+    return null;
+  }
+}
+
+function tryReverseNativeEditArgs(
+  currentText: string,
+  toolArgs?: Record<string, unknown>,
+): string | null
+{
+  if (!toolArgs) return null;
+  const pairs: Array<{ target: string; replacement: string }> = [];
+  if (typeof toolArgs.Target === "string" && typeof toolArgs.Replacement === "string")
+  {
+    pairs.push({ target: toolArgs.Target, replacement: toolArgs.Replacement });
+  }
+  else if (typeof toolArgs.TargetContent === "string" && typeof toolArgs.ReplacementContent === "string")
+  {
+    pairs.push({ target: toolArgs.TargetContent, replacement: toolArgs.ReplacementContent });
+  }
+  else if (Array.isArray(toolArgs.Edits))
+  {
+    for (const item of toolArgs.Edits)
+    {
+      if (item && typeof item === "object" && !Array.isArray(item))
+      {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.Target === "string" && typeof rec.Replacement === "string")
+        {
+          pairs.push({ target: rec.Target, replacement: rec.Replacement });
+        }
+      }
+    }
+  }
+  if (pairs.length === 0) return null;
+
+  let text = currentText;
+  let reversedAny = false;
+  for (let i = pairs.length - 1; i >= 0; i--)
+  {
+    const p = pairs[i]!;
+    if (!p.replacement) continue;
+    const idx = text.indexOf(p.replacement);
+    if (idx >= 0)
+    {
+      text = text.slice(0, idx) + p.target + text.slice(idx + p.replacement.length);
+      reversedAny = true;
+    }
+  }
+  return reversedAny ? text : null;
+}
+
+/**
+ * Records a completed native edit_file / write_file call directly in PostToolUse
+ * without needing a PreToolUse hook (avoiding any pre-tool permission interference).
+ */
+export async function recordNativePostEdit(options: {
+  toolCallId: string;
+  workspacePath: string;
+  conversationId: string;
+  lastUserInput?: string;
+  toolName: string;
+  targetPaths: string[];
+  toolArgs?: Record<string, unknown>;
+  env?: NodeJS.ProcessEnv;
+}): Promise<{ ok: boolean; recordedCount: number }>
+{
+  const env = options.env ?? process.env;
+  const storeRoot = resolveReviewStoreRoot(env);
+  const workspacePath = canonicalizeDirSync(options.workspacePath);
+  const workspaceId = computeWorkspaceId(workspacePath);
+  const existingState = await readWorkspaceState(storeRoot, workspaceId);
+
+  const writes: RecordedApplyWrite[] = [];
+  for (const rawPath of options.targetPaths)
+  {
+    const absPath = path.resolve(rawPath);
+    if (!isPathInsideWorkspace(workspacePath, absPath)) continue;
+
+    let newBuf: Buffer;
+    let fileMode: number | null = null;
+    try
+    {
+      const [buf, st] = await Promise.all([fs.readFile(absPath), fs.stat(absPath)]);
+      newBuf = buf;
+      fileMode = st.mode;
+    }
+    catch
+    {
+      continue;
+    }
+
+    const relPath = toPosixPath(path.relative(workspacePath, absPath));
+    const prevTracked = existingState?.files[relPath];
+
+    let existed = true;
+    let originalBuffer: Buffer | null = null;
+
+    if (prevTracked && prevTracked.lastAfterBlob)
+    {
+      // Use the last known post-edit content as the before-snapshot for this batch.
+      originalBuffer = await readBlob(storeRoot, workspaceId, prevTracked.lastAfterBlob);
+      existed = true;
+    }
+    else
+    {
+      // First touch by native tool: try Git HEAD first, then reverse edit_file args.
+      const gitHead = tryReadGitHeadBlob(workspacePath, relPath);
+      if (gitHead !== null)
+      {
+        originalBuffer = gitHead;
+        existed = true;
+      }
+      else if (options.toolName === "write_file" || options.toolName === "write_to_file")
+      {
+        const overwrite = Boolean(options.toolArgs?.Overwrite);
+        existed = overwrite;
+        originalBuffer = null;
+      }
+      else
+      {
+        const reversed = tryReverseNativeEditArgs(newBuf.toString("utf8"), options.toolArgs);
+        if (reversed !== null)
+        {
+          originalBuffer = Buffer.from(reversed, "utf8");
+          existed = true;
+        }
+        else
+        {
+          existed = false;
+          originalBuffer = null;
+        }
+      }
+    }
+
+    if (originalBuffer !== null && originalBuffer.equals(newBuf))
+    {
+      continue;
+    }
+
+    const oldLines = originalBuffer ? parseTextLines(originalBuffer).lines.length : 0;
+    const newLines = parseTextLines(newBuf).lines.length;
+    writes.push({
+      relPath,
+      absPath,
+      existed,
+      created: !existed,
+      originalBuffer,
+      originalMode: fileMode,
+      newBuffer: newBuf,
+      hunkCount: 1,
+      lineDelta: newLines - oldLines,
+    });
+  }
+
+  if (writes.length === 0)
+  {
+    return { ok: true, recordedCount: 0 };
+  }
+
+  const summary =
+    writes.length === 1
+      ? `${options.toolName}: ${writes[0]!.relPath}`
+      : `${options.toolName}: ${writes.length} files`;
+
+  await recordApplyEditsBatch({
+    workspacePath,
+    writes,
+    summary,
+    source: "native",
+    conversationId: options.conversationId,
+    ...(options.lastUserInput?.trim() ? { userPrompt: options.lastUserInput.trim() } : {}),
+    ...(options.toolCallId.trim() ? { hookCallId: options.toolCallId.trim() } : {}),
+    env,
+  });
+
+  return { ok: true, recordedCount: writes.length };
 }
 
 /**

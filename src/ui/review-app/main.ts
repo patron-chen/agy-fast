@@ -229,11 +229,15 @@ const state: UiState = {
 let armedTimer: number | null = null;
 let toastTimer: number | null = null;
 let postBindRecheckTimer: number | null = null;
-let sidecarPollTimer: number | null = null;
+let liveSyncTimer: number | null = null;
+let syncInFlight = false;
+let userPinnedWorkspace = false;
+let userPinnedConversation = false;
+let lastKnownGlobalUpdatedAt = 0;
 
 const app = isSidecarMode
   ? null
-  : new App({ name: "agy-fast-review", version: "0.3.4" }, {});
+  : new App({ name: "agy-fast-review", version: "0.3.5" }, {});
 
 function setToast(kind: "info" | "ok" | "warn" | "err", text: string, durationMs = 4000): void
 {
@@ -1546,6 +1550,8 @@ function bindGlobalEvents(): void
       const wsId = (target as HTMLSelectElement).value;
       if (wsId)
       {
+        userPinnedWorkspace = wsId !== state.workspaces[0]?.workspaceId;
+        userPinnedConversation = false;
         state.activeWorkspaceId = wsId;
         state.selectedRelPath = null;
         state.activeConversationId = null;
@@ -1559,6 +1565,7 @@ function bindGlobalEvents(): void
       const convId = (target as HTMLSelectElement).value;
       if (convId)
       {
+        userPinnedConversation = convId !== state.workspaceState?.conversations?.[0]?.conversationId;
         state.activeConversationId = convId;
         const conv = getActiveConversation();
         if (conv && state.fileFilter === "pending" && conv.pendingCount === 0 && conv.files.length > 0)
@@ -1612,7 +1619,9 @@ function bindGlobalEvents(): void
     switch (action)
     {
       case "refresh":
-        void loadWorkspaces(state.activeWorkspaceId ?? undefined, state.selectedRelPath ?? undefined);
+        userPinnedWorkspace = false;
+        userPinnedConversation = false;
+        void loadWorkspaces();
         break;
       case "accept-all":
         void handleAccept();
@@ -1854,18 +1863,19 @@ function bindGlobalEvents(): void
   });
 }
 
-async function bootstrapSidecar(): Promise<void>
+async function fetchSidecarContext(): Promise<{
+  conversationId?: string;
+  workspaceId?: string;
+}>
 {
-  state.connected = true;
   const rawSearch =
     (typeof (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__?: string }).__ANTIGRAVITY_SIDECAR_SEARCH__ === "string"
       ? (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__: string }).__ANTIGRAVITY_SIDECAR_SEARCH__
       : location.search) || "";
   const searchParams = new URLSearchParams(rawSearch);
   const queryConvId = searchParams.get("conversationId")?.trim() || "";
-
-  let preferredWsId: string | undefined;
-  let preferredConvId: string | undefined = queryConvId || undefined;
+  let conversationId: string | undefined = queryConvId || undefined;
+  let workspaceId: string | undefined;
   try
   {
     const ctxUrl = queryConvId
@@ -1878,46 +1888,136 @@ async function bootstrapSidecar(): Promise<void>
         conversationId?: string | null;
         workspaceId?: string | null;
       };
-      if (ctx.conversationId) preferredConvId = ctx.conversationId;
-      if (ctx.workspaceId) preferredWsId = ctx.workspaceId;
+      if (ctx.conversationId) conversationId = ctx.conversationId;
+      if (ctx.workspaceId) workspaceId = ctx.workspaceId;
     }
   }
   catch
   {
-    // Non-fatal: fall back to latest workspace.
+    // Fall back gracefully.
   }
+  return { conversationId, workspaceId };
+}
 
-  await loadWorkspaces(preferredWsId, undefined, preferredConvId);
-
-  // Lightweight live refresh while the side pane is visible (only re-renders when updatedAt advances).
-  if (sidecarPollTimer !== null)
+/**
+ * Checks for newer edits across workspaces and conversations and refreshes automatically
+ * when the panel opens, regains focus, or receives background writes—no manual Refresh needed.
+ */
+async function syncLatestSilently(forceCheck = false): Promise<void>
+{
+  if (syncInFlight || !state.connected || state.commentDraft) return;
+  if (!forceCheck && document.hidden) return;
+  syncInFlight = true;
+  try
   {
-    window.clearInterval(sidecarPollTimer);
-  }
-  sidecarPollTimer = window.setInterval(() =>
-  {
-    if (document.hidden || state.commentDraft) return;
-    const wsId = state.activeWorkspaceId;
-    if (!wsId)
+    let preferredWsId: string | undefined;
+    let preferredConvId: string | undefined;
+    if (isSidecarMode)
     {
-      void loadWorkspaces(preferredWsId, undefined, preferredConvId);
+      const ctx = await fetchSidecarContext();
+      preferredWsId = ctx.workspaceId;
+      preferredConvId = ctx.conversationId;
+    }
+
+    const data = await callServer<{ workspaces: WorkspaceSummary[] }>("review_list_workspaces");
+    const workspaces = data?.workspaces ?? [];
+    const topWs = workspaces[0];
+    const newestGlobalTs = topWs?.updatedAt ?? 0;
+
+    // Follow Sidecar conversation context if it points to a different workspace/conversation.
+    const ctxChanged =
+      Boolean(preferredWsId && preferredWsId !== state.activeWorkspaceId && !userPinnedWorkspace) ||
+      Boolean(preferredConvId && preferredConvId !== state.activeConversationId && !userPinnedConversation);
+
+    const activeWsEntry = workspaces.find((w) => w.workspaceId === state.activeWorkspaceId);
+    const activeWsAdvanced =
+      Boolean(activeWsEntry && activeWsEntry.updatedAt > (state.workspaceState?.updatedAt ?? 0));
+    const globalAdvanced = newestGlobalTs > lastKnownGlobalUpdatedAt;
+
+    if (!forceCheck && !ctxChanged && !activeWsAdvanced && !globalAdvanced)
+    {
       return;
     }
-    void callServer<{ state: WorkspaceStateView | null }>("review_get_state", {
-      workspaceId: wsId,
-    }).then((fresh) =>
+
+    lastKnownGlobalUpdatedAt = Math.max(lastKnownGlobalUpdatedAt, newestGlobalTs);
+    state.workspaces = workspaces;
+
+    let nextWsId = state.activeWorkspaceId;
+    if (!userPinnedWorkspace)
     {
-      if (!fresh?.state) return;
-      if (fresh.state.updatedAt > (state.workspaceState?.updatedAt ?? 0))
-      {
-        void loadWorkspaceState(
-          wsId,
-          state.selectedRelPath ?? undefined,
-          state.activeConversationId ?? preferredConvId,
-        );
-      }
-    });
-  }, 2500);
+      nextWsId = preferredWsId ?? topWs?.workspaceId ?? nextWsId;
+    }
+    if (!nextWsId || !workspaces.some((w) => w.workspaceId === nextWsId))
+    {
+      nextWsId = topWs?.workspaceId ?? null;
+    }
+
+    if (!nextWsId)
+    {
+      state.activeWorkspaceId = null;
+      state.workspaceState = null;
+      state.selectedRelPath = null;
+      state.activeDiff = null;
+      render();
+      return;
+    }
+
+    const wsSwitched = nextWsId !== state.activeWorkspaceId;
+    state.activeWorkspaceId = nextWsId;
+    const nextConvHint =
+      wsSwitched || !userPinnedConversation
+        ? (preferredConvId ?? undefined)
+        : (state.activeConversationId ?? undefined);
+
+    // When a newer edit lands and user did not pin an old conversation, jump to the latest conversation.
+    if (!wsSwitched && !userPinnedConversation && (activeWsAdvanced || globalAdvanced) && !preferredConvId)
+    {
+      state.activeConversationId = null;
+      state.fileFilter = "pending";
+    }
+
+    await loadWorkspaceState(
+      nextWsId,
+      wsSwitched ? undefined : (state.selectedRelPath ?? undefined),
+      nextConvHint,
+    );
+  }
+  finally
+  {
+    syncInFlight = false;
+  }
+}
+
+function startLiveSync(): void
+{
+  window.addEventListener("focus", () =>
+  {
+    void syncLatestSilently(true);
+  });
+  document.addEventListener("visibilitychange", () =>
+  {
+    if (!document.hidden)
+    {
+      void syncLatestSilently(true);
+    }
+  });
+  if (liveSyncTimer !== null)
+  {
+    window.clearInterval(liveSyncTimer);
+  }
+  liveSyncTimer = window.setInterval(() =>
+  {
+    void syncLatestSilently(false);
+  }, 2000);
+}
+
+async function bootstrapSidecar(): Promise<void>
+{
+  state.connected = true;
+  const ctx = await fetchSidecarContext();
+  await loadWorkspaces(ctx.workspaceId, undefined, ctx.conversationId);
+  lastKnownGlobalUpdatedAt = state.workspaces[0]?.updatedAt ?? 0;
+  startLiveSync();
 }
 
 async function bootstrap(): Promise<void>
@@ -1949,13 +2049,15 @@ async function bootstrap(): Promise<void>
     const firstChanged = typeof files[0]?.relPath === "string" ? files[0].relPath : undefined;
     if (wsId)
     {
+      userPinnedWorkspace = false;
+      userPinnedConversation = false;
       state.viewMode = "conversation";
       state.fileFilter = "pending";
     }
     const prevUpdatedAt = state.workspaceState?.updatedAt ?? 0;
     void loadWorkspaces(wsId, firstChanged, convId).then(() =>
     {
-      // Re-check briefly after PostToolUse hook finishes authoritative conversation binding.
+      lastKnownGlobalUpdatedAt = Math.max(lastKnownGlobalUpdatedAt, state.workspaces[0]?.updatedAt ?? 0);
       if (postBindRecheckTimer !== null)
       {
         window.clearTimeout(postBindRecheckTimer);
@@ -1994,6 +2096,8 @@ async function bootstrap(): Promise<void>
     state.canSendMessage = Boolean(caps?.message);
     state.canUpdateContext = Boolean(caps?.updateModelContext);
     await loadWorkspaces();
+    lastKnownGlobalUpdatedAt = state.workspaces[0]?.updatedAt ?? 0;
+    startLiveSync();
   }
   catch (err)
   {

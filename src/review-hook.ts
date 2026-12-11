@@ -1,12 +1,8 @@
-import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
   bindLatestBatchToConversation,
-  commitNativeEditSnapshot,
-  consumeUnreportedConversationSummary,
   recordActiveConversationContext,
-  stageNativeEditSnapshot,
-  type UnreportedConversationSummary,
+  recordNativePostEdit,
 } from "./utils/review-store.js";
 
 interface HookPayload
@@ -20,8 +16,6 @@ interface HookPayload
   cwd?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
-  transcriptPath?: string;
-  transcript_path?: string;
   toolCall?: {
     id?: string;
     name?: string;
@@ -203,117 +197,6 @@ function extractNativeTargetPaths(args: Record<string, unknown>, baseCwd?: strin
   return out;
 }
 
-function toFileLinkUri(absPath: string): string
-{
-  const norm = absPath.replace(/\\/g, "/");
-  if (/^[A-Za-z]:\//.test(norm))
-  {
-    const drive = norm.slice(0, 2);
-    const rest = norm
-      .slice(2)
-      .split("/")
-      .map((s) => encodeURIComponent(s))
-      .join("/");
-    return `file:///${drive}${rest}`;
-  }
-  const rest = norm
-    .split("/")
-    .map((s) => encodeURIComponent(s))
-    .join("/");
-  return `file://${rest.startsWith("/") ? "" : "/"}${rest}`;
-}
-
-/**
- * Inspects the tail of transcript.jsonl to determine if the model's latest
- * PLANNER_RESPONSE ended the turn (i.e. emitted no tool_calls).
- */
-async function isTurnFinalizedInTranscript(transcriptPath?: string): Promise<boolean>
-{
-  if (!transcriptPath || !transcriptPath.trim())
-  {
-    return true;
-  }
-  try
-  {
-    const handle = await fs.open(transcriptPath, "r");
-    try
-    {
-      const st = await handle.stat();
-      if (st.size === 0) return false;
-      const readLen = Math.min(st.size, 64 * 1024);
-      const buf = Buffer.alloc(readLen);
-      await handle.read(buf, 0, readLen, st.size - readLen);
-      const lines = buf.toString("utf8").split(/\r?\n/);
-      for (let i = lines.length - 1; i >= 0; i--)
-      {
-        const line = lines[i]?.trim();
-        if (!line || !line.startsWith("{") || !line.endsWith("}")) continue;
-        try
-        {
-          const entry = JSON.parse(line) as {
-            type?: string;
-            tool_calls?: unknown[];
-          };
-          if (entry.type === "PLANNER_RESPONSE")
-          {
-            const hasTools = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
-            return !hasTools;
-          }
-        }
-        catch
-        {
-          // Ignore partial head line when reading from tail offset.
-        }
-      }
-      return false;
-    }
-    finally
-    {
-      await handle.close();
-    }
-  }
-  catch
-  {
-    // If transcript cannot be inspected, fail conservatively (do not spam mid-turn).
-    return false;
-  }
-}
-
-function formatTurnSummaryMarkdown(summary: UnreportedConversationSummary): string
-{
-  const totalFiles = summary.files.length;
-  const totalAdd = summary.files.reduce((acc, f) => acc + f.addedLines, 0);
-  const totalDel = summary.files.reduce((acc, f) => acc + f.deletedLines, 0);
-  const batchNote =
-    summary.totalBatchCount > 1 ? ` · 合并 ${summary.totalBatchCount} 批` : "";
-
-  const lines: string[] = [
-    `> **本对话已修改 ${totalFiles} 个文件** (\`+${totalAdd} -${totalDel}\`${batchNote}) — [Review Changes](sidecar://agy-fast/review/)`,
-    ">",
-  ];
-
-  const maxListed = 15;
-  for (const f of summary.files.slice(0, maxListed))
-  {
-    const kindTag = f.created ? "`NEW`" : "`MOD`";
-    const sourceTag =
-      f.source === "mixed"
-        ? " *(fast+native)*"
-        : f.source === "native"
-          ? " *(native)*"
-          : "";
-    const countTag = f.editCount > 1 ? ` ×${f.editCount}` : "";
-    const delta = `\`+${f.addedLines} -${f.deletedLines}\``;
-    lines.push(`> - ${kindTag} [${f.relPath}](${toFileLinkUri(f.absPath)}) ${delta}${countTag}${sourceTag}`);
-  }
-  if (summary.files.length > maxListed)
-  {
-    lines.push(`> - *…其余 ${summary.files.length - maxListed} 个文件请在 Review 面板查看*`);
-  }
-
-  return lines.join("\n");
-}
-
 function resolveEffectiveWorkspace(
   argCwd: string,
   payloadCwd: string,
@@ -339,41 +222,6 @@ function resolveEffectiveWorkspace(
   if (payloadCwd && path.isAbsolute(payloadCwd)) return payloadCwd;
   const firstWs = workspacePaths.find((w) => w && path.isAbsolute(w));
   return firstWs ?? "";
-}
-
-async function handlePreToolUse(payload: HookPayload): Promise<void>
-{
-  const toolCall = payload.toolCall ?? payload.tool_call;
-  const toolName = typeof toolCall?.name === "string" ? toolCall.name : "";
-  if (!NATIVE_WRITE_TOOLS.has(toolName))
-  {
-    writeAndExit("{}\n");
-    return;
-  }
-  const toolCallId = typeof toolCall?.id === "string" ? toolCall.id.trim() : "";
-  const toolArgs =
-    toolCall?.args && typeof toolCall.args === "object" && !Array.isArray(toolCall.args)
-      ? toolCall.args
-      : {};
-  const payloadCwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
-  const rawWs = Array.isArray(payload.workspacePaths)
-    ? payload.workspacePaths
-    : Array.isArray(payload.workspace_paths)
-      ? payload.workspace_paths
-      : [];
-  const baseCwd = payloadCwd || (typeof rawWs[0] === "string" ? rawWs[0].trim() : "");
-  const targetPaths = extractNativeTargetPaths(toolArgs, baseCwd);
-
-  if (toolCallId && targetPaths.length > 0)
-  {
-    await stageNativeEditSnapshot({
-      toolCallId,
-      filePaths: targetPaths,
-      env: process.env,
-    });
-  }
-  // Emit empty {} so host keeps its standard permission policy untouched.
-  writeAndExit("{}\n");
 }
 
 async function handlePostToolUse(payload: HookPayload): Promise<void>
@@ -408,7 +256,7 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
   ).filter((p): p is string => typeof p === "string" && p.trim().length > 0);
   const payloadCwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : "";
 
-  // Branch A: Native edit_file / write_file unification.
+  // Branch A: Native edit_file / write_file unification (PostToolUse-only, no PreToolUse hook).
   if (NATIVE_WRITE_TOOLS.has(toolName))
   {
     if (payload.error && payload.error.trim())
@@ -419,18 +267,26 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
     const baseCwd = payloadCwd || rawWorkspacePaths[0] || "";
     const targetPaths = extractNativeTargetPaths(toolArgs, baseCwd);
     const effectiveWorkspace = resolveEffectiveWorkspace("", payloadCwd, rawWorkspacePaths, targetPaths);
-    if (effectiveWorkspace)
+    if (effectiveWorkspace && targetPaths.length > 0)
     {
-      await commitNativeEditSnapshot({
+      await recordNativePostEdit({
         toolCallId,
         workspacePath: effectiveWorkspace,
         conversationId: conversationId.trim(),
         ...(lastUserInput.trim() ? { lastUserInput: lastUserInput.trim() } : {}),
         toolName,
-        fallbackPaths: targetPaths,
+        targetPaths,
+        toolArgs,
         env: process.env,
       });
     }
+    await recordActiveConversationContext({
+      conversationId: conversationId.trim(),
+      ...(lastUserInput.trim() ? { lastUserInput: lastUserInput.trim() } : {}),
+      cwd: effectiveWorkspace || payloadCwd || undefined,
+      workspacePaths: rawWorkspacePaths,
+      env: process.env,
+    });
     writeAndExit("{}\n");
     return;
   }
@@ -489,67 +345,6 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
   writeAndExit("{}\n");
 }
 
-async function handlePostInvocation(payload: HookPayload): Promise<void>
-{
-  const conversationId =
-    (typeof payload.conversationId === "string" ? payload.conversationId : "") ||
-    (typeof payload.conversation_id === "string" ? payload.conversation_id : "");
-  if (!conversationId.trim())
-  {
-    writeAndExit("{}\n");
-    return;
-  }
-
-  const transcriptPath =
-    (typeof payload.transcriptPath === "string" ? payload.transcriptPath : "") ||
-    (typeof payload.transcript_path === "string" ? payload.transcript_path : "");
-
-  // Only emit the modified-files card when the model has finished replying (no pending tool_calls).
-  const turnFinished = await isTurnFinalizedInTranscript(transcriptPath);
-  if (!turnFinished)
-  {
-    writeAndExit("{}\n");
-    return;
-  }
-
-  const rawWorkspacePaths = (Array.isArray(payload.workspacePaths)
-    ? payload.workspacePaths
-    : Array.isArray(payload.workspace_paths)
-      ? payload.workspace_paths
-      : []
-  ).filter((p): p is string => typeof p === "string" && p.trim().length > 0);
-  const payloadCwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
-
-  const summary = await consumeUnreportedConversationSummary({
-    conversationId: conversationId.trim(),
-    ...(payloadCwd ? { cwd: payloadCwd } : {}),
-    workspacePaths: rawWorkspacePaths,
-    env: process.env,
-  });
-
-  if (!summary)
-  {
-    writeAndExit("{}\n");
-    return;
-  }
-
-  const markdown = formatTurnSummaryMarkdown(summary);
-  // Render inline to user with empty systemMessage so it costs 0 model tokens.
-  const response = {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: "",
-          metadata: {
-            user_markdown: markdown,
-          },
-        },
-      },
-    ],
-  };
-  writeAndExit(`${JSON.stringify(response)}\n`);
-}
-
 async function main(): Promise<void>
 {
   try
@@ -572,21 +367,18 @@ async function main(): Promise<void>
       (typeof payload.hookEventName === "string" ? payload.hookEventName : "") ||
       (typeof payload.hook_event_name === "string" ? payload.hook_event_name : "");
 
-    if (eventName === "PreToolUse")
+    // Defensive guard: only handle PostToolUse (or legacy payloads without eventName).
+    if (eventName && eventName !== "PostToolUse")
     {
-      await handlePreToolUse(payload);
+      writeAndExit("{}\n");
       return;
     }
-    if (eventName === "PostInvocation")
-    {
-      await handlePostInvocation(payload);
-      return;
-    }
+
     await handlePostToolUse(payload);
   }
   catch
   {
-    // Always fail open so tool/turn execution is never disrupted.
+    // Always fail open so tool execution is never disrupted.
     writeAndExit("{}\n");
   }
 }

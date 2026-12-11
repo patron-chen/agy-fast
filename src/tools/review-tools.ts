@@ -54,6 +54,12 @@ export async function buildReviewLaunchResult(
   {
     targetWs = workspaces[0];
   }
+  let latestConversationId: string | undefined;
+  if (targetWs)
+  {
+    const wsView = await getWorkspaceStateView(targetWs.workspaceId, env);
+    latestConversationId = wsView?.conversations?.[0]?.conversationId;
+  }
   const summaryText = targetWs
     ? `Opened agy-fast Review for ${targetWs.workspacePath} (${targetWs.pendingCount} pending file(s)).`
     : "Opened agy-fast Review (no tracked edits yet).";
@@ -67,6 +73,7 @@ export async function buildReviewLaunchResult(
             workspaceId: targetWs.workspaceId,
             workspacePath: targetWs.workspacePath,
             pendingCount: targetWs.pendingCount,
+            ...(latestConversationId ? { conversationId: latestConversationId } : {}),
           }
         : {}),
       workspacesCount: workspaces.length,

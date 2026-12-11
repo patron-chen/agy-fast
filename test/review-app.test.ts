@@ -16,6 +16,7 @@ import {
   getWorkspaceStateView,
   listTrackedWorkspaces,
   recordActiveConversationContext,
+  resolveReviewStoreRoot,
   revertTrackedFile,
   revertTrackedHunk,
   setFileReviewed,
@@ -296,6 +297,16 @@ describe("agy-fast Review MCP App & Store", () =>
     const launchPayload = launchRes?.result as { isError: boolean; structuredContent?: Record<string, unknown> };
     assert.equal(launchPayload.isError, false);
     assert.ok(launchPayload.structuredContent);
+    assert.ok(launchPayload.structuredContent.workspaceId);
+    assert.ok(launchPayload.structuredContent.conversationId, "open_review must expose latest conversationId");
+
+    // Store root must ignore PLUGIN_DATA so MCP server, hooks, and Sidecar share one directory
+    const customCacheDir = path.join(os.tmpdir(), "agy-fast-unified-cache-test");
+    const resolvedWithPluginData = resolveReviewStoreRoot({
+      PLUGIN_DATA: path.join(os.tmpdir(), "should-be-ignored-plugin-data"),
+      AGY_FAST_CACHE_DIR: customCacheDir,
+    });
+    assert.equal(resolvedWithPluginData, path.join(path.resolve(customCacheDir), "review-store"));
 
     // App-only tool call works end-to-end
     const wsCall = await server.handleMessage({
@@ -451,7 +462,7 @@ describe("agy-fast Review MCP App & Store", () =>
     }
   });
 
-  it("unifies native edit_file/write_file with apply_edits and emits turn-end user_markdown card only when turn completes", async () =>
+  it("unifies native edit_file/write_file with apply_edits via PostToolUse-only hook (no PreToolUse required)", async () =>
   {
     const mixWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mix-ws-"));
     const mixStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mix-store-"));
@@ -463,7 +474,9 @@ describe("agy-fast Review MCP App & Store", () =>
     {
       const sharedPath = path.join(mixWs, "shared.ts");
       const nativeOnlyPath = path.join(mixWs, "native-only.ts");
+      const untrackedEditPath = path.join(mixWs, "untracked-edit.ts");
       await fs.writeFile(sharedPath, "export const A = 1;\nexport const B = 1;\n", "utf8");
+      await fs.writeFile(untrackedEditPath, "export const FLAG = false;\n", "utf8");
 
       await recordActiveConversationContext({
         conversationId: convId,
@@ -483,23 +496,8 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(r1.isError, false);
       const workspaceId = String(r1.structuredContent?.workspaceId);
 
-      // 2) Native edit_file modifies shared.ts (B: 1 -> 2) via PreToolUse -> write -> PostToolUse
-      const pre1 = spawnSync(process.execPath, [hookScript], {
-        input: JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: convId,
-          cwd: mixWs,
-          workspacePaths: [mixWs],
-          toolCall: { id: "native_edit_1", name: "edit_file", args: { Path: sharedPath } },
-        }),
-        encoding: "utf8",
-        env: mixEnv,
-      });
-      assert.equal(pre1.status, 0, pre1.stderr);
-      assert.equal(pre1.stdout.trim(), "{}");
-
+      // 2) Native edit_file modifies shared.ts (B: 1 -> 2) — PostToolUse only (uses prior lastAfterBlob)
       await fs.writeFile(sharedPath, "export const A = 2;\nexport const B = 2;\n", "utf8");
-
       const post1 = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
           hookEventName: "PostToolUse",
@@ -507,7 +505,15 @@ describe("agy-fast Review MCP App & Store", () =>
           lastUserInput: "混合使用 apply_edits 和原生 edit_file 修改文件",
           cwd: mixWs,
           workspacePaths: [mixWs],
-          toolCall: { id: "native_edit_1", name: "edit_file", args: { Path: sharedPath } },
+          toolCall: {
+            id: "native_edit_1",
+            name: "edit_file",
+            args: {
+              Path: sharedPath,
+              Target: "export const B = 1;",
+              Replacement: "export const B = 2;",
+            },
+          },
         }),
         encoding: "utf8",
         env: mixEnv,
@@ -515,22 +521,8 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(post1.status, 0, post1.stderr);
       assert.equal(post1.stdout.trim(), "{}");
 
-      // 3) Native write_file creates native-only.ts
-      const pre2 = spawnSync(process.execPath, [hookScript], {
-        input: JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: convId,
-          cwd: mixWs,
-          workspacePaths: [mixWs],
-          toolCall: { id: "native_write_2", name: "write_file", args: { Path: nativeOnlyPath } },
-        }),
-        encoding: "utf8",
-        env: mixEnv,
-      });
-      assert.equal(pre2.status, 0, pre2.stderr);
-
+      // 3) Native write_file creates native-only.ts — PostToolUse only
       await fs.writeFile(nativeOnlyPath, "export const NATIVE = true;\n", "utf8");
-
       const post2 = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
           hookEventName: "PostToolUse",
@@ -538,93 +530,84 @@ describe("agy-fast Review MCP App & Store", () =>
           lastUserInput: "混合使用 apply_edits 和原生 edit_file 修改文件",
           cwd: mixWs,
           workspacePaths: [mixWs],
-          toolCall: { id: "native_write_2", name: "write_file", args: { Path: nativeOnlyPath } },
+          toolCall: {
+            id: "native_write_2",
+            name: "write_file",
+            args: { Path: nativeOnlyPath, Content: "export const NATIVE = true;\n" },
+          },
         }),
         encoding: "utf8",
         env: mixEnv,
       });
       assert.equal(post2.status, 0, post2.stderr);
+      assert.equal(post2.stdout.trim(), "{}");
 
-      // Verify unified conversation state: shared.ts is mixed (not externallyModified!), native-only.ts is native.
+      // 4) Native edit_file on an untracked non-git file recovers pre-edit baseline via reverse Target/Replacement
+      await fs.writeFile(untrackedEditPath, "export const FLAG = true;\n", "utf8");
+      const post3 = spawnSync(process.execPath, [hookScript], {
+        input: JSON.stringify({
+          hookEventName: "PostToolUse",
+          conversationId: convId,
+          lastUserInput: "混合使用 apply_edits 和原生 edit_file 修改文件",
+          cwd: mixWs,
+          workspacePaths: [mixWs],
+          toolCall: {
+            id: "native_edit_3",
+            name: "edit_file",
+            args: {
+              Path: untrackedEditPath,
+              Target: "export const FLAG = false;",
+              Replacement: "export const FLAG = true;",
+            },
+          },
+        }),
+        encoding: "utf8",
+        env: mixEnv,
+      });
+      assert.equal(post3.status, 0, post3.stderr);
+      assert.equal(post3.stdout.trim(), "{}");
+
+      // Verify unified conversation state: shared.ts is mixed (not externallyModified!), native files tracked cleanly.
       const view = await getWorkspaceStateView(workspaceId, mixEnv);
       assert.ok(view);
       const conv = view.conversations.find((c) => c.conversationId === convId);
       assert.ok(conv);
-      assert.equal(conv.fileCount, 2);
+      assert.equal(conv.fileCount, 3);
       const sharedEntry = conv.files.find((f) => f.relPath === "shared.ts");
       const nativeEntry = conv.files.find((f) => f.relPath === "native-only.ts");
-      assert.ok(sharedEntry && nativeEntry);
+      const untrackedEntry = conv.files.find((f) => f.relPath === "untracked-edit.ts");
+      assert.ok(sharedEntry && nativeEntry && untrackedEntry);
       assert.equal(sharedEntry.source, "mixed");
       assert.equal(sharedEntry.externallyModified, false);
       assert.equal(nativeEntry.source, "native");
       assert.equal(nativeEntry.created, true);
+      assert.equal(untrackedEntry.source, "native");
+      assert.equal(untrackedEntry.created, false);
 
-      // 4) PostInvocation mid-turn (PLANNER_RESPONSE still has tool_calls) must emit {}
-      const transcriptPath = path.join(mixStore, "transcript.jsonl");
-      await fs.writeFile(
-        transcriptPath,
-        `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
-        "utf8",
-      );
-      const midInv = spawnSync(process.execPath, [hookScript], {
+      // Verify reversed baseline diff on untracked-edit.ts shows FLAG: false -> true
+      const untrackedDiff = await getFileDiff({
+        workspaceId,
+        relPath: "untracked-edit.ts",
+        mode: "conversation",
+        conversationId: convId,
+        env: mixEnv,
+      });
+      assert.ok(untrackedDiff);
+      assert.ok(untrackedDiff.hunks[0]!.lines.some((l) => l.type === "del" && l.content.includes("FLAG = false")));
+      assert.ok(untrackedDiff.hunks[0]!.lines.some((l) => l.type === "add" && l.content.includes("FLAG = true")));
+
+      // Verify non-PostToolUse events are ignored safely with {}
+      const ignored = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
           hookEventName: "PostInvocation",
           conversationId: convId,
           cwd: mixWs,
-          workspacePaths: [mixWs],
-          transcriptPath,
         }),
         encoding: "utf8",
         env: mixEnv,
       });
-      assert.equal(midInv.status, 0, midInv.stderr);
-      assert.equal(midInv.stdout.trim(), "{}");
-
-      // 5) PostInvocation at turn end (PLANNER_RESPONSE without tool_calls) emits user_markdown card with sidecar:// link
-      await fs.appendFile(
-        transcriptPath,
-        `${JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "All done!" })}\n`,
-        "utf8",
-      );
-      const endInv = spawnSync(process.execPath, [hookScript], {
-        input: JSON.stringify({
-          hookEventName: "PostInvocation",
-          conversationId: convId,
-          cwd: mixWs,
-          workspacePaths: [mixWs],
-          transcriptPath,
-        }),
-        encoding: "utf8",
-        env: mixEnv,
-      });
-      assert.equal(endInv.status, 0, endInv.stderr);
-      const parsedEnd = JSON.parse(endInv.stdout) as {
-        injectSteps?: Array<{
-          systemMessage?: { systemMessage: string; metadata?: { user_markdown?: string } };
-        }>;
-      };
-      const sysMsg = parsedEnd.injectSteps?.[0]?.systemMessage;
-      assert.equal(sysMsg?.systemMessage, "", "model must receive empty systemMessage (0 token cost)");
-      const md = sysMsg?.metadata?.user_markdown ?? "";
-      assert.match(md, /sidecar:\/\/agy-fast\/review\//);
-      assert.match(md, /shared\.ts/);
-      assert.match(md, /native-only\.ts/);
-      assert.match(md, /fast\+native/);
-
-      // 6) Repeating PostInvocation without new edits must not spam duplicate cards
-      const repeatInv = spawnSync(process.execPath, [hookScript], {
-        input: JSON.stringify({
-          hookEventName: "PostInvocation",
-          conversationId: convId,
-          cwd: mixWs,
-          workspacePaths: [mixWs],
-          transcriptPath,
-        }),
-        encoding: "utf8",
-        env: mixEnv,
-      });
-      assert.equal(repeatInv.status, 0, repeatInv.stderr);
-      assert.equal(repeatInv.stdout.trim(), "{}");
+      assert.equal(ignored.status, 0, ignored.stderr);
+      assert.equal(ignored.stdout.trim(), "{}");
     }
     finally
     {
