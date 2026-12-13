@@ -276,6 +276,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### 2. `apply_edits` — 原子多处/跨文件编辑 + 内联校验
 - **本轮修改摘要** — Antigravity 回复末尾的文件列表默认折叠。点击 **N files changed** 展开或收起，点击文件名打开原文件。无需展开即可点击 **Review** 直达 agy-fast 审阅侧栏。同一文件跨批次修改时只列一次，增删行数留空。所有文件都有准确行数时才显示合计。
+- **审阅更新** — 切回标签页时，Review 会检查已追踪的修改。更新同一份 Diff 时，原内容会保持可见，滚动位置也会保留。若在插件外修改了文件，可点击**刷新**重新读取。
 - **单次最多 50 个文件**：默认全内存预校验后原子写入（任意失配或重叠均不改动磁盘）；大批量可传 `bestEffort: true` 按文件原子提交成功项，并对失败项自动返回最相近代码行与行号漂移提示，便于精准重试。
 - **工作区写边界与属性保留**：默认强制写入路径与 `verify.cwd` 位于当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接逃逸及 `.git` 元数据；确需跨工作区写入可显式设 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`）；无损保留 CRLF/混合换行符、UTF-8 BOM、文件权限与工作区内软链接；支持 `startLine`/`endLine`（全局唯一匹配且偏移 `≤50` 行时自动纠偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 与可选 `+-2` 行紧凑差异输出 `diff: true`。
 - **可选内联 `verify`**：落盘后直接执行构建/类型检查/测试命令，自动过滤 Pino/Bunyan info JSON 与 Maven 尾注噪声，保留核心报错根因。

@@ -260,7 +260,6 @@ let syncInFlight = false;
 let isResizingPane = false;
 let userPinnedWorkspace = false;
 let userPinnedConversation = false;
-let lastKnownGlobalUpdatedAt = 0;
 
 function persistLayoutPrefs(): void
 {
@@ -634,49 +633,41 @@ async function loadWorkspaceState(
   }
   state.selectedRelPath = nextRel;
 
-  render();
-  if (nextRel)
-  {
-    await loadSelectedDiff();
-  }
-  else
-  {
-    state.activeDiff = null;
-    render();
-  }
+  await loadSelectedDiff();
 }
 
 async function loadSelectedDiff(): Promise<void>
 {
-  if (!state.activeWorkspaceId || !state.selectedRelPath)
+  const { activeWorkspaceId: workspaceId, selectedRelPath: relPath, viewMode: mode, activeDiff } = state;
+  if (!workspaceId || !relPath)
   {
     state.activeDiff = null;
+    state.diffLoading = false;
     render();
     return;
   }
 
-  state.diffLoading = true;
-  render();
-
-  const args: Record<string, unknown> = {
-    workspaceId: state.activeWorkspaceId,
-    relPath: state.selectedRelPath,
-    mode: state.viewMode,
-    contextLines: 3,
-  };
-  if (state.viewMode === "batch" && state.activeBatchId)
+  const batchId = mode === "batch" ? state.activeBatchId ?? undefined : undefined;
+  const conversationId = mode === "conversation" ? state.activeConversationId ?? undefined : undefined;
+  // Leave the current diff visible until fresh data for the same selection is ready.
+  const sameDiff =
+    activeDiff?.workspaceId === workspaceId &&
+    activeDiff.relPath === relPath &&
+    activeDiff.mode === mode &&
+    activeDiff.batchId === batchId &&
+    activeDiff.conversationId === conversationId;
+  if (!sameDiff)
   {
-    args.batchId = state.activeBatchId;
-  }
-  else if (state.viewMode === "conversation" && state.activeConversationId)
-  {
-    args.conversationId = state.activeConversationId;
+    state.diffLoading = true;
+    render();
   }
 
-  const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", args);
+  const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", {
+    workspaceId, relPath, mode, batchId, conversationId, contextLines: 3,
+  });
   state.activeDiff = data?.diff ?? null;
   state.diffLoading = false;
-  render();
+  render(sameDiff);
 }
 
 async function openOriginalFile(absPath: string): Promise<void>
@@ -1413,7 +1404,17 @@ function renderReviewTray(): string
   `;
 }
 
-function render(): void
+function renderWorkspaceOptions(): string
+{
+  if (!state.workspaces.length) return `<option value="">暂无已追踪工作区</option>`;
+  return state.workspaces.map((w) =>
+  {
+    const label = `${shortWorkspaceName(w.workspacePath)} (${w.pendingCount} 待审)`;
+    return `<option value="${escapeHtml(w.workspaceId)}" title="${escapeHtml(w.workspacePath)}" ${w.workspaceId === state.activeWorkspaceId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+  }).join("");
+}
+
+function render(preserveScroll = false): void
 {
   const root = document.getElementById("app");
   if (!root) return;
@@ -1430,17 +1431,6 @@ function render(): void
   const resolvedCount = scopeFiles.filter((f) => f.status !== "pending").length;
   const totalResolvedAll = ws ? ws.files.filter((f) => f.status !== "pending").length : 0;
   const visibleFiles = getVisibleFiles();
-
-  const workspaceOptions =
-    state.workspaces.length === 0
-      ? `<option value="">暂无已追踪工作区</option>`
-      : state.workspaces
-          .map((w) =>
-          {
-            const label = `${shortWorkspaceName(w.workspacePath)} (${w.pendingCount} 待审)`;
-            return `<option value="${escapeHtml(w.workspaceId)}" title="${escapeHtml(w.workspacePath)}" ${w.workspaceId === state.activeWorkspaceId ? "selected" : ""}>${escapeHtml(label)}</option>`;
-          })
-          .join("");
 
   const conversationSelector =
     state.viewMode === "conversation" && convList.length > 0
@@ -1530,13 +1520,19 @@ function render(): void
   const effectiveFilePaneWidth = getEffectiveFilePaneWidth();
   const collapsedBadgeCount = pendingCount > 0 ? pendingCount : visibleFiles.length;
 
+  // Capture offsets just before replacing the DOM, including scrolling during the RPC.
+  const scrollAreas = ".file-list, .diff-scroll, .diff-table-wrap";
+  const offsets = preserveScroll
+    ? Array.from(root.querySelectorAll(scrollAreas), (el) => ({ top: el.scrollTop, left: el.scrollLeft }))
+    : [];
+
   root.innerHTML = `
     <div class="topbar">
       <div class="topbar-row">
         <div class="topbar-group">
           <span class="brand">⚡ agy-fast Review</span>
           <select class="select" id="workspace-select" title="${escapeHtml(ws?.workspacePath ?? "")}">
-            ${workspaceOptions}
+            ${renderWorkspaceOptions()}
           </select>
           ${pendingCount > 0 ? `<span class="pill pill-accent">${reviewedCount}/${pendingCount} 已审</span>` : ""}
         </div>
@@ -1611,6 +1607,17 @@ function render(): void
     </div>
     ${renderReviewTray()}
   `;
+
+  if (offsets.length)
+  {
+    root.querySelectorAll(scrollAreas).forEach((el, index) =>
+    {
+      const offset = offsets[index];
+      if (!offset) return;
+      el.scrollTop = offset.top;
+      el.scrollLeft = offset.left;
+    });
+  }
 
   // Focus active comment textarea if just opened.
   const ta = document.getElementById("comment-textarea") as HTMLTextAreaElement | null;
@@ -2167,58 +2174,50 @@ async function fetchSidecarContext(): Promise<{
  * Checks for newer edits across workspaces and conversations and refreshes automatically
  * when the panel opens, regains focus, or receives background writes—no manual Refresh needed.
  */
-async function syncLatestSilently(forceCheck = false): Promise<void>
+async function syncLatestSilently(): Promise<void>
 {
-  if (syncInFlight || isResizingPane || !state.connected || state.commentDraft) return;
-  if (!forceCheck && document.hidden) return;
+  if (document.hidden || syncInFlight || isResizingPane || !state.connected || state.commentDraft) return;
   syncInFlight = true;
   try
   {
-    let preferredWsId: string | undefined;
-    let preferredConvId: string | undefined;
-    if (isSidecarMode)
-    {
-      const ctx = await fetchSidecarContext();
-      preferredWsId = ctx.workspaceId;
-      preferredConvId = ctx.conversationId;
-    }
-
+    const ctx = isSidecarMode ? await fetchSidecarContext() : {};
     const data = await callServer<{ workspaces: WorkspaceSummary[] }>("review_list_workspaces");
-    const workspaces = data?.workspaces ?? [];
+    if (!data) return;
+    const { workspaces } = data;
     const topWs = workspaces[0];
-    const newestGlobalTs = topWs?.updatedAt ?? 0;
+    const globalAdvanced = (topWs?.updatedAt ?? 0) > (state.workspaces[0]?.updatedAt ?? 0);
+    const activeWs = workspaces.find((w) => w.workspaceId === state.activeWorkspaceId);
+    const contextWs = workspaces.find((w) => w.workspaceId === ctx.workspaceId);
+    const nextWs = (userPinnedWorkspace ? activeWs : contextWs)
+      ?? (globalAdvanced ? topWs : activeWs)
+      ?? topWs;
+    const nextWsId = nextWs?.workspaceId ?? null;
+    const wsSwitched = nextWsId !== state.activeWorkspaceId;
+    state.workspaces = workspaces;
 
-    // Follow Sidecar conversation context if it points to a different workspace/conversation.
-    const ctxChanged =
-      Boolean(preferredWsId && preferredWsId !== state.activeWorkspaceId && !userPinnedWorkspace) ||
-      Boolean(preferredConvId && preferredConvId !== state.activeConversationId && !userPinnedConversation);
-
-    const activeWsEntry = workspaces.find((w) => w.workspaceId === state.activeWorkspaceId);
-    const activeWsAdvanced =
-      Boolean(activeWsEntry && activeWsEntry.updatedAt > (state.workspaceState?.updatedAt ?? 0));
-    const globalAdvanced = newestGlobalTs > lastKnownGlobalUpdatedAt;
-
-    if (!forceCheck && !ctxChanged && !activeWsAdvanced && !globalAdvanced)
+    // The host can report a conversation with no edits. Keep the fallback selection
+    // until a tracked conversation is available or a write advances the workspace.
+    const preferredConvId = nextWsId && ctx.workspaceId === nextWsId && (wsSwitched || !userPinnedConversation)
+      ? ctx.conversationId
+      : undefined;
+    const convSwitched =
+      preferredConvId && preferredConvId !== state.activeConversationId &&
+      state.workspaceState?.conversations.some((c) => c.conversationId === preferredConvId);
+    const activeWsAdvanced = (activeWs?.updatedAt ?? 0) > (state.workspaceState?.updatedAt ?? 0);
+    if (!wsSwitched && !convSwitched && !activeWsAdvanced)
     {
+      // A write in another workspace only changes the dropdown.
+      if (globalAdvanced)
+      {
+        const select = document.getElementById("workspace-select");
+        if (select) select.innerHTML = renderWorkspaceOptions();
+      }
       return;
     }
 
-    lastKnownGlobalUpdatedAt = Math.max(lastKnownGlobalUpdatedAt, newestGlobalTs);
-    state.workspaces = workspaces;
-
-    let nextWsId = state.activeWorkspaceId;
-    if (!userPinnedWorkspace)
-    {
-      nextWsId = preferredWsId ?? topWs?.workspaceId ?? nextWsId;
-    }
-    if (!nextWsId || !workspaces.some((w) => w.workspaceId === nextWsId))
-    {
-      nextWsId = topWs?.workspaceId ?? null;
-    }
-
+    state.activeWorkspaceId = nextWsId;
     if (!nextWsId)
     {
-      state.activeWorkspaceId = null;
       state.workspaceState = null;
       state.selectedRelPath = null;
       state.activeDiff = null;
@@ -2226,15 +2225,13 @@ async function syncLatestSilently(forceCheck = false): Promise<void>
       return;
     }
 
-    const wsSwitched = nextWsId !== state.activeWorkspaceId;
-    state.activeWorkspaceId = nextWsId;
-    const nextConvHint =
-      wsSwitched || !userPinnedConversation
-        ? (preferredConvId ?? undefined)
-        : (state.activeConversationId ?? undefined);
-
     // When a newer edit lands and user did not pin an old conversation, jump to the latest conversation.
-    if (!wsSwitched && !userPinnedConversation && (activeWsAdvanced || globalAdvanced) && !preferredConvId)
+    if (wsSwitched)
+    {
+      userPinnedConversation = false;
+      state.activeConversationId = null;
+    }
+    else if (!userPinnedConversation && activeWsAdvanced && !preferredConvId)
     {
       state.activeConversationId = null;
       state.fileFilter = "pending";
@@ -2243,7 +2240,7 @@ async function syncLatestSilently(forceCheck = false): Promise<void>
     await loadWorkspaceState(
       nextWsId,
       wsSwitched ? undefined : (state.selectedRelPath ?? undefined),
-      nextConvHint,
+      preferredConvId,
     );
   }
   finally
@@ -2254,25 +2251,15 @@ async function syncLatestSilently(forceCheck = false): Promise<void>
 
 function startLiveSync(): void
 {
-  window.addEventListener("focus", () =>
-  {
-    void syncLatestSilently(true);
-  });
-  document.addEventListener("visibilitychange", () =>
-  {
-    if (!document.hidden)
-    {
-      void syncLatestSilently(true);
-    }
-  });
+  // Returning to the tab checks for changes just like a regular poll.
+  const check = () => void syncLatestSilently();
+  window.addEventListener("focus", check);
+  document.addEventListener("visibilitychange", check);
   if (liveSyncTimer !== null)
   {
     window.clearInterval(liveSyncTimer);
   }
-  liveSyncTimer = window.setInterval(() =>
-  {
-    void syncLatestSilently(false);
-  }, 2000);
+  liveSyncTimer = window.setInterval(check, 2000);
 }
 
 async function bootstrapSidecar(): Promise<void>
@@ -2280,7 +2267,6 @@ async function bootstrapSidecar(): Promise<void>
   state.connected = true;
   const ctx = await fetchSidecarContext();
   await loadWorkspaces(ctx.workspaceId, undefined, ctx.conversationId);
-  lastKnownGlobalUpdatedAt = state.workspaces[0]?.updatedAt ?? 0;
   startLiveSync();
 }
 
@@ -2321,7 +2307,6 @@ async function bootstrap(): Promise<void>
     const prevUpdatedAt = state.workspaceState?.updatedAt ?? 0;
     void loadWorkspaces(wsId, firstChanged, convId).then(() =>
     {
-      lastKnownGlobalUpdatedAt = Math.max(lastKnownGlobalUpdatedAt, state.workspaces[0]?.updatedAt ?? 0);
       if (postBindRecheckTimer !== null)
       {
         window.clearTimeout(postBindRecheckTimer);
@@ -2360,7 +2345,6 @@ async function bootstrap(): Promise<void>
     state.canSendMessage = Boolean(caps?.message);
     state.canUpdateContext = Boolean(caps?.updateModelContext);
     await loadWorkspaces();
-    lastKnownGlobalUpdatedAt = state.workspaces[0]?.updatedAt ?? 0;
     startLiveSync();
   }
   catch (err)
