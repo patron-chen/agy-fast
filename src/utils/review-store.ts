@@ -767,6 +767,49 @@ type EditOp =
   | { type: "del"; oldIdx: number }
   | { type: "add"; newIdx: number };
 
+// Count-only callers need just the current frontier. Only the interactive diff
+// saves the trace for reconstructing individual hunks.
+export function findLineEditDistance(
+  oldLines: readonly string[],
+  newLines: readonly string[],
+  prefix: number,
+  suffix: number,
+  trace?: Int32Array[],
+): number | undefined
+{
+  const n = oldLines.length - prefix - suffix;
+  const m = newLines.length - prefix - suffix;
+  if (n + m > MAX_DIFF_LINES_FOR_MYERS || Math.abs(n - m) > MAX_MYERS_EDIT_DISTANCE) return undefined;
+  const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
+  const v = new Int32Array(2 * maxD + 1);
+  for (let d = 0; d <= maxD; d++)
+  {
+    trace?.push(v.slice());
+    for (let k = -d; k <= d; k += 2)
+    {
+      const kIdx = k + maxD;
+      let x: number;
+      if (k === -d || (k !== d && (v[kIdx - 1] ?? 0) < (v[kIdx + 1] ?? 0)))
+      {
+        x = v[kIdx + 1] ?? 0;
+      }
+      else
+      {
+        x = (v[kIdx - 1] ?? 0) + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && oldLines[prefix + x] === newLines[prefix + y])
+      {
+        x++;
+        y++;
+      }
+      v[kIdx] = x;
+      if (x >= n && y >= m) return d;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Computes exact line-level edit script via Myers O(ND) algorithm with
  * common prefix/suffix trimming and graceful fallback for massive diffs.
@@ -829,62 +872,11 @@ function computeLineEditScript(
       ops.push({ type: "del", oldIdx: midOldStart + i });
     }
   }
-  else if (n + m > MAX_DIFF_LINES_FOR_MYERS)
-  {
-    // Safety fallback for gigantic files to prevent excessive memory use.
-    truncated = true;
-    for (let i = 0; i < n; i++)
-    {
-      ops.push({ type: "del", oldIdx: midOldStart + i });
-    }
-    for (let j = 0; j < m; j++)
-    {
-      ops.push({ type: "add", newIdx: midNewStart + j });
-    }
-  }
   else
   {
-    const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
-    const offset = maxD;
-    const v = new Int32Array(2 * maxD + 1);
     const trace: Int32Array[] = [];
-    let foundD = -1;
-
-    for (let d = 0; d <= maxD; d++)
-    {
-      trace.push(v.slice());
-      for (let k = -d; k <= d; k += 2)
-      {
-        const kIdx = k + offset;
-        let x: number;
-        if (k === -d || (k !== d && (v[kIdx - 1] ?? 0) < (v[kIdx + 1] ?? 0)))
-        {
-          x = v[kIdx + 1] ?? 0;
-        }
-        else
-        {
-          x = (v[kIdx - 1] ?? 0) + 1;
-        }
-        let y = x - k;
-        while (x < n && y < m && oldLines[midOldStart + x] === newLines[midNewStart + y])
-        {
-          x++;
-          y++;
-        }
-        v[kIdx] = x;
-        if (x >= n && y >= m)
-        {
-          foundD = d;
-          break;
-        }
-      }
-      if (foundD >= 0)
-      {
-        break;
-      }
-    }
-
-    if (foundD < 0)
+    const foundD = findLineEditDistance(oldLines, newLines, prefix, suffix, trace);
+    if (foundD === undefined)
     {
       truncated = true;
       for (let i = 0; i < n; i++)
@@ -898,6 +890,7 @@ function computeLineEditScript(
     }
     else
     {
+      const offset = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
       const midOps: EditOp[] = [];
       let x = n;
       let y = m;

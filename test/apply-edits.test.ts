@@ -56,6 +56,8 @@ describe("apply_edits", () => {
     });
 
     assert.equal(res.isError, false);
+    assert.match(res.text, /Review: 3 files changed \+4 -3/);
+    assert.deepEqual(res.structuredContent?.diffTotals, { addedLines: 4, deletedLines: 3 });
     assert.match(res.text, /a\.ts: updated \(2 matches\), lines \+0, diff \+2 -2/);
     assert.match(res.text, /b\.ts: updated \(1 match\), lines \+0, diff \+1 -1/);
     assert.match(res.text, /nested\/created\.txt: created, lines \+1, diff \+1 -0/);
@@ -70,7 +72,32 @@ describe("apply_edits", () => {
     );
   });
 
-  it("counts changed lines once per file and omits approximate review counts", async () =>
+  it("reports this write's +7 -5 in both the row and summary for a previously edited file", async () =>
+  {
+    const relPath = "ui/Settings.xaml";
+    const target = "a\nb\nc\nd\ne";
+    const first = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: relPath, create: "<Window>\n" + target + "\n</Window>\n" }],
+    });
+    assert.equal(first.isError, false);
+    const next = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: relPath, hunks: [{ target, replacement: "1\n2\n3\n4\n5\n6\n7" }] }],
+      verify: `${JSON.stringify(process.execPath)} --version`,
+    });
+    assert.equal(next.isError, false);
+    assert.match(next.text, /Review: 1 file changed \+7 -5/);
+    assert.match(next.text, /ui\/Settings\.xaml: updated \(1 match\), lines \+2, diff \+7 -5/);
+    assert.deepEqual(next.structuredContent?.diffTotals, { addedLines: 7, deletedLines: 5 });
+    const files = next.structuredContent?.changedFiles as Array<Record<string, unknown>>;
+    assert.equal(files.length, 1);
+    assert.equal(files[0]?.lineDelta, 2);
+    assert.equal(files[0]?.addedLines, 7);
+    assert.equal(files[0]?.deletedLines, 5);
+  });
+
+  it("reports exact per-file and batch counts, including widely separated edits", async () =>
   {
     const file = path.join(tmpDir, "counts.txt");
     await fs.writeFile(file, "\uFEFFone two\r\nremove\r\nkeep\r\n");
@@ -80,7 +107,8 @@ describe("apply_edits", () => {
     ];
     const preview = await runApplyEdits({ cwd: tmpDir, edits, dryRun: true });
     assert.equal(preview.isError, false);
-    assert.doesNotMatch(preview.text, /, diff /);
+    assert.doesNotMatch(preview.text, /, diff |Review:/);
+    assert.equal(preview.structuredContent, undefined);
 
     const edited = await runApplyEdits({ cwd: tmpDir, edits });
     assert.equal(edited.isError, false, edited.text);
@@ -93,8 +121,9 @@ describe("apply_edits", () => {
     });
     assert.equal(deleted.isError, false);
     assert.match(deleted.text, /lines -1, diff \+0 -1/);
+    assert.match(deleted.text, /Review: 1 file changed \+0 -1/);
 
-    // The compact diff falls back to a whole-region replacement above its LCS budget.
+    // The compact preview can exceed its LCS budget even for two isolated substitutions.
     const middle = "shared\n".repeat(250);
     await fs.writeFile(file, `old\n${middle}old\n`);
     const wide = await runApplyEdits({
@@ -102,8 +131,21 @@ describe("apply_edits", () => {
       edits: [{ path: "counts.txt", create: `new\n${middle}new\n`, overwrite: true }],
     });
     assert.equal(wide.isError, false);
-    assert.match(wide.text, /lines \+0/);
-    assert.doesNotMatch(wide.text, /, diff /);
+    assert.match(wide.text, /lines \+0, diff \+2 -2/);
+    assert.deepEqual(wide.structuredContent?.diffTotals, { addedLines: 2, deletedLines: 2 });
+
+    // Never report the entire replaced region or an incomplete total as an exact count.
+    const unknown = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "counts.txt", create: "different\n".repeat(5000), overwrite: true },
+        { path: "known.txt", create: "known\n" },
+      ],
+    });
+    assert.equal(unknown.isError, false);
+    assert.doesNotMatch(unknown.text, /Review:|counts\.txt:.*diff /);
+    assert.match(unknown.text, /known\.txt: created, lines \+1, diff \+1 -0/);
+    assert.equal(unknown.structuredContent?.diffTotals, undefined);
 
     const disabled = await runApplyEdits({
       cwd: tmpDir,
@@ -111,7 +153,8 @@ describe("apply_edits", () => {
     }, { env: { AGY_FAST_REVIEW_APP: "0" } });
     assert.equal(disabled.isError, false);
     assert.match(disabled.text, /created, lines \+1/);
-    assert.doesNotMatch(disabled.text, /, diff /);
+    assert.doesNotMatch(disabled.text, /, diff |Review:/);
+    assert.equal(disabled.structuredContent, undefined);
   });
 
   it("modifies zero files when any hunk fails across any file (all-or-nothing)", async () => {
@@ -606,6 +649,8 @@ describe("apply_edits", () => {
     assert.match(partial.text, /Partial edit applied \(1\/2 file\(s\) written; 1 file\(s\) failed/);
     assert.match(partial.text, /retry all intended edits for these failed files/);
     assert.match(partial.text, /be-ok\.java: updated \(1 match\), lines \+0, diff \+1 -1/);
+    assert.match(partial.text, /Review: 1 file changed \+1 -1/);
+    assert.deepEqual(partial.structuredContent?.diffTotals, { addedLines: 1, deletedLines: 1 });
     assert.equal(partial.text.match(/, diff /g)?.length, 1);
     assert.match(partial.text, /Closest match near line 3/);
     assert.match(partial.text, /Verify skipped/);
@@ -2088,7 +2133,8 @@ describe("apply_edits", () => {
     });
     assert.equal(singleRes.isError, false);
     assert.match(singleRes.text, /Applied edits to 0 file\(s\) \(1 unchanged\):/);
-    assert.doesNotMatch(singleRes.text, /, diff /);
+    assert.doesNotMatch(singleRes.text, /, diff |Review:/);
+    assert.equal(singleRes.structuredContent, undefined);
     assert.match(
       singleRes.text,
       /- noop-only\.ts: unchanged \(no-op: replacement identical to target\)/,
@@ -2115,6 +2161,8 @@ describe("apply_edits", () => {
     });
     assert.equal(mixedRes.isError, false);
     assert.match(mixedRes.text, /Applied edits to 1 file\(s\) \(1 unchanged\):/);
+    assert.match(mixedRes.text, /Review: 1 file changed \+1 -1/);
+    assert.deepEqual(mixedRes.structuredContent?.diffTotals, { addedLines: 1, deletedLines: 1 });
     assert.match(mixedRes.text, /- real-edit\.ts: updated \(1 match\), lines \+0/);
     assert.match(
       mixedRes.text,

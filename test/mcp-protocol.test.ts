@@ -254,10 +254,23 @@ describe("MCP Stdio Server end-to-end", () => {
     ).content[0]?.text;
     assert.match(sliceText ?? "", /\[function\] greet/);
 
-    const editText = (
-      byId.get(6)?.result as { content: Array<{ text: string }> }
-    ).content[0]?.text;
-    assert.match(editText ?? "", /Applied edits to 1 file/);
+    const edit = byId.get(6)?.result as {
+      content: Array<{ text: string }>;
+      structuredContent: {
+        changedFiles: Array<{ relPath: string; lineDelta: number; addedLines: number; deletedLines: number }>;
+        diffTotals: { addedLines: number; deletedLines: number };
+      };
+    };
+    const editText = edit.content[0]?.text ?? "";
+    assert.match(editText, /Applied edits to 1 file/);
+    assert.match(editText, /Review: 1 file changed \+1 -1/);
+    assert.match(editText, /demo\.ts: updated .*lines \+0, diff \+1 -1/);
+    const changed = edit.structuredContent.changedFiles[0]!;
+    assert.equal(changed.relPath, "demo.ts");
+    assert.equal(changed.lineDelta, 0);
+    assert.equal(changed.addedLines, 1);
+    assert.equal(changed.deletedLines, 1);
+    assert.deepEqual(edit.structuredContent.diffTotals, { addedLines: 1, deletedLines: 1 });
     assert.match(await fs.readFile(path.join(tmpDir, "demo.ts"), "utf8"), /hello \$\{name\}/);
 
     const checkText = (
@@ -2708,6 +2721,9 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.ok(rule);
     assert.doesNotMatch(rule, /Modified Files|Review Changes|`NEW`|`MOD`/);
     assert.match(rule, /across batches/i);
+    assert.match(rule, /changedFiles/);
+    assert.match(rule, /diffTotals/);
+    assert.match(rule, /1 file changed \+7 -5/);
 
     // A blank line terminates the raw HTML block. Review must work even before expansion.
     const example = rule.slice(rule.indexOf("<div ")).trim();

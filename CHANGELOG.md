@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `apply_edits` now returns per-file additions and deletions plus exact batch totals in both text and structured results. The turn summary uses the current reply's edits and keeps counts for widely separated changes.
 - Review no longer flashes every two seconds when the current conversation has no tracked edits. Returning to the tab checks for changes, and updates to the same diff preserve the scroll position.
 
 ---

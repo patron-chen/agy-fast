@@ -38,6 +38,7 @@ import {
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
 import {
+  findLineEditDistance,
   recordApplyEditsBatch,
   type RecordedApplyWrite,
 } from "../utils/review-store.js";
@@ -1832,21 +1833,54 @@ function compareDiffLines(oldLines: string[], newLines: string[])
   return { prefix, suffix, aLen, bLen, dp };
 }
 
-function formatReviewCounts(plan: PlannedWrite): string
+interface LineCounts
 {
-  if (plan.created) return `, diff +${plan.lineDelta} -0`;
-  if (!plan.originalBuffer || !isUtf8(plan.originalBuffer)) return "";
+  addedLines: number;
+  deletedLines: number;
+}
+
+function countReviewLines(plan: PlannedWrite): LineCounts | undefined
+{
+  if (plan.created) return { addedLines: plan.lineDelta, deletedLines: 0 };
+  if (!plan.originalBuffer || !isUtf8(plan.originalBuffer)) return undefined;
 
   const lines = (text: string) =>
     splitDiffLines(text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n")).lines;
-  const { aLen, bLen, dp } = compareDiffLines(
-    lines(plan.originalBuffer.toString("utf8")),
-    lines(plan.newContent),
-  );
-  // Large replacements use an approximate diff for display. Never count those as all-new lines.
-  if (aLen && bLen && !dp) return "";
-  const common = dp?.[0] ?? 0;
-  return `, diff +${bLen - common} -${aLen - common}`;
+  const before = lines(plan.originalBuffer.toString("utf8"));
+  const after = lines(plan.newContent);
+  const { prefix, suffix, aLen, bLen, dp } = compareDiffLines(before, after);
+  let common = dp?.[0] ?? 0;
+  if (aLen && bLen && !dp)
+  {
+    // Distant edits can exceed the compact preview budget despite a small actual diff.
+    const distance = findLineEditDistance(before, after, prefix, suffix);
+    if (distance === undefined) return undefined;
+    common = (aLen + bLen - distance) / 2;
+  }
+  return { addedLines: bLen - common, deletedLines: aLen - common };
+}
+
+function collectReviewCounts(plans: readonly PlannedWrite[])
+{
+  const byPath = new Map<string, LineCounts>();
+  let addedLines = 0;
+  let deletedLines = 0;
+  let complete = true;
+  for (const plan of plans)
+  {
+    if (plan.isNoOp) continue;
+    const counts = countReviewLines(plan);
+    if (!counts)
+    {
+      complete = false;
+      continue;
+    }
+    byPath.set(plan.relPath, counts);
+    addedLines += counts.addedLines;
+    deletedLines += counts.deletedLines;
+  }
+  const totals = complete && byPath.size > 0 ? { addedLines, deletedLines } : undefined;
+  return { byPath, totals };
 }
 
 function computeLineDiffOps(
@@ -2261,12 +2295,10 @@ async function recordCommittedReviewBatch(
   baseCwd: string,
   plans: readonly PlannedWrite[],
   summary: string,
+  counts: ReturnType<typeof collectReviewCounts>,
   verifyStatus?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Record<string, unknown> | undefined> {
-  if (env.AGY_FAST_REVIEW_APP === "0") {
-    return undefined;
-  }
   const writes: RecordedApplyWrite[] = [];
   for (const p of plans) {
     if (p.isNoOp) continue;
@@ -2300,7 +2332,8 @@ async function recordCommittedReviewBatch(
       conversationId: rec.conversationId,
       conversationTitle: rec.conversationTitle,
       pendingCount: rec.pendingCount,
-      changedFiles: rec.changedFiles,
+      changedFiles: rec.changedFiles.map((file) => ({ ...file, ...counts.byPath.get(file.relPath) })),
+      ...(counts.totals ? { diffTotals: counts.totals } : {}),
     };
   } catch {
     // Never fail an already-committed edit batch due to review-store I/O errors.
@@ -2867,7 +2900,13 @@ export async function runApplyEdits(
     }
   }
 
-  const showReviewCounts = !input.dryRun && (options.env ?? process.env).AGY_FAST_REVIEW_APP !== "0";
+  // Text-only and structured MCP clients must see the same per-batch statistics.
+  const review = !input.dryRun && (options.env ?? process.env).AGY_FAST_REVIEW_APP !== "0"
+    ? collectReviewCounts(plans)
+    : undefined;
+  const reviewLine = review?.totals
+    ? `\nReview: ${review.byPath.size} file${review.byPath.size === 1 ? "" : "s"} changed +${review.totals.addedLines} -${review.totals.deletedLines}`
+    : "";
   const summaryLines = plans.map((p) => {
     if (p.isNoOp) {
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
@@ -2880,8 +2919,9 @@ export async function runApplyEdits(
     const action = p.created
       ? "created"
       : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    const counts = showReviewCounts ? formatReviewCounts(p) : "";
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}${counts}`;
+    const counts = review?.byPath.get(p.relPath);
+    const diff = counts ? `, diff +${counts.addedLines} -${counts.deletedLines}` : "";
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${diff}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
@@ -2890,11 +2930,12 @@ export async function runApplyEdits(
     (writtenCount === 1
       ? `Edited ${plans.find((p) => !p.isNoOp)?.relPath ?? "1 file"}`
       : `Edited ${writtenCount} files`);
+  const recordReview = (verifyStatus?: string) => review
+    ? recordCommittedReviewBatch(baseCwd, plans, batchSummary, review, verifyStatus, options.env)
+    : undefined;
 
   if (bestEffort && errors.length > 0) {
-    const reviewPayload = !input.dryRun
-      ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, undefined, options.env)
-      : undefined;
+    const reviewPayload = await recordReview();
     const totalFiles = mergedByPath.size;
     const failedFileCount = Math.max(1, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
@@ -2903,7 +2944,7 @@ export async function runApplyEdits(
       : `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${failedFileCount} file(s) failed — do NOT re-send applied files):`;
     return {
       text: formatBestEffortPartialResult({
-        partialHeader,
+        partialHeader: partialHeader + reviewLine,
         errors,
         summaryLines,
         noOpCount,
@@ -2921,7 +2962,7 @@ export async function runApplyEdits(
     : noOpCount > 0
       ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):`
       : `Applied edits to ${plans.length} file(s):`;
-  const appliedFull = `${header}\n${summaryLines.join("\n")}`;
+  const appliedFull = `${header}${reviewLine}\n${summaryLines.join("\n")}`;
 
   // Phase 3: optional inline verify
   if (!input.dryRun && validatedVerify) {
@@ -2971,10 +3012,11 @@ export async function runApplyEdits(
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.
-    const verifyScopedHeader =
+    const verifyScopedHeader = (
       status === "PASS"
         ? header
-        : `${header} [VERIFY ${status} — fix before proceeding]`;
+        : `${header} [VERIFY ${status} — fix before proceeding]`
+    ) + reviewLine;
     const verifyAppliedFull = `${verifyScopedHeader}\n${summaryLines.join("\n")}`;
     const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
     const reservedForApplied =
@@ -3141,13 +3183,7 @@ export async function runApplyEdits(
       }
     }
 
-    const reviewPayload = await recordCommittedReviewBatch(
-      baseCwd,
-      plans,
-      batchSummary,
-      status,
-      options.env,
-    );
+    const reviewPayload = await recordReview(status);
 
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
@@ -3156,9 +3192,7 @@ export async function runApplyEdits(
     };
   }
 
-  const reviewPayload = !input.dryRun
-    ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, undefined, options.env)
-    : undefined;
+  const reviewPayload = await recordReview();
 
   if (includeDiff) {
     const diffBlocks = plans

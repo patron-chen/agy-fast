@@ -5952,6 +5952,33 @@ function serializeTextLines(lines, eol, hasTrailingNewline, hasBom) {
   const body = Buffer.from(text, "utf8");
   return hasBom ? Buffer.concat([Buffer.from([239, 187, 191]), body]) : body;
 }
+function findLineEditDistance(oldLines, newLines, prefix, suffix, trace) {
+  const n = oldLines.length - prefix - suffix;
+  const m = newLines.length - prefix - suffix;
+  if (n + m > MAX_DIFF_LINES_FOR_MYERS || Math.abs(n - m) > MAX_MYERS_EDIT_DISTANCE) return void 0;
+  const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
+  const v = new Int32Array(2 * maxD + 1);
+  for (let d = 0; d <= maxD; d++) {
+    trace?.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      const kIdx = k + maxD;
+      let x;
+      if (k === -d || k !== d && (v[kIdx - 1] ?? 0) < (v[kIdx + 1] ?? 0)) {
+        x = v[kIdx + 1] ?? 0;
+      } else {
+        x = (v[kIdx - 1] ?? 0) + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && oldLines[prefix + x] === newLines[prefix + y]) {
+        x++;
+        y++;
+      }
+      v[kIdx] = x;
+      if (x >= n && y >= m) return d;
+    }
+  }
+  return void 0;
+}
 function computeLineEditScript(oldLines, newLines) {
   const nTotal = oldLines.length;
   const mTotal = newLines.length;
@@ -5983,46 +6010,10 @@ function computeLineEditScript(oldLines, newLines) {
     for (let i = 0; i < n; i++) {
       ops.push({ type: "del", oldIdx: midOldStart + i });
     }
-  } else if (n + m > MAX_DIFF_LINES_FOR_MYERS) {
-    truncated = true;
-    for (let i = 0; i < n; i++) {
-      ops.push({ type: "del", oldIdx: midOldStart + i });
-    }
-    for (let j = 0; j < m; j++) {
-      ops.push({ type: "add", newIdx: midNewStart + j });
-    }
   } else {
-    const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
-    const offset = maxD;
-    const v = new Int32Array(2 * maxD + 1);
     const trace = [];
-    let foundD = -1;
-    for (let d = 0; d <= maxD; d++) {
-      trace.push(v.slice());
-      for (let k = -d; k <= d; k += 2) {
-        const kIdx = k + offset;
-        let x;
-        if (k === -d || k !== d && (v[kIdx - 1] ?? 0) < (v[kIdx + 1] ?? 0)) {
-          x = v[kIdx + 1] ?? 0;
-        } else {
-          x = (v[kIdx - 1] ?? 0) + 1;
-        }
-        let y = x - k;
-        while (x < n && y < m && oldLines[midOldStart + x] === newLines[midNewStart + y]) {
-          x++;
-          y++;
-        }
-        v[kIdx] = x;
-        if (x >= n && y >= m) {
-          foundD = d;
-          break;
-        }
-      }
-      if (foundD >= 0) {
-        break;
-      }
-    }
-    if (foundD < 0) {
+    const foundD = findLineEditDistance(oldLines, newLines, prefix, suffix, trace);
+    if (foundD === void 0) {
       truncated = true;
       for (let i = 0; i < n; i++) {
         ops.push({ type: "del", oldIdx: midOldStart + i });
@@ -6031,6 +6022,7 @@ function computeLineEditScript(oldLines, newLines) {
         ops.push({ type: "add", newIdx: midNewStart + j });
       }
     } else {
+      const offset = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE);
       const midOps = [];
       let x = n;
       let y = m;
@@ -8451,17 +8443,39 @@ function compareDiffLines(oldLines, newLines) {
   }
   return { prefix, suffix, aLen, bLen: bLen2, dp };
 }
-function formatReviewCounts(plan) {
-  if (plan.created) return `, diff +${plan.lineDelta} -0`;
-  if (!plan.originalBuffer || !isUtf8(plan.originalBuffer)) return "";
+function countReviewLines(plan) {
+  if (plan.created) return { addedLines: plan.lineDelta, deletedLines: 0 };
+  if (!plan.originalBuffer || !isUtf8(plan.originalBuffer)) return void 0;
   const lines = (text) => splitDiffLines(text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n")).lines;
-  const { aLen, bLen: bLen2, dp } = compareDiffLines(
-    lines(plan.originalBuffer.toString("utf8")),
-    lines(plan.newContent)
-  );
-  if (aLen && bLen2 && !dp) return "";
-  const common = dp?.[0] ?? 0;
-  return `, diff +${bLen2 - common} -${aLen - common}`;
+  const before = lines(plan.originalBuffer.toString("utf8"));
+  const after = lines(plan.newContent);
+  const { prefix, suffix, aLen, bLen: bLen2, dp } = compareDiffLines(before, after);
+  let common = dp?.[0] ?? 0;
+  if (aLen && bLen2 && !dp) {
+    const distance = findLineEditDistance(before, after, prefix, suffix);
+    if (distance === void 0) return void 0;
+    common = (aLen + bLen2 - distance) / 2;
+  }
+  return { addedLines: bLen2 - common, deletedLines: aLen - common };
+}
+function collectReviewCounts(plans) {
+  const byPath = /* @__PURE__ */ new Map();
+  let addedLines = 0;
+  let deletedLines = 0;
+  let complete = true;
+  for (const plan of plans) {
+    if (plan.isNoOp) continue;
+    const counts = countReviewLines(plan);
+    if (!counts) {
+      complete = false;
+      continue;
+    }
+    byPath.set(plan.relPath, counts);
+    addedLines += counts.addedLines;
+    deletedLines += counts.deletedLines;
+  }
+  const totals = complete && byPath.size > 0 ? { addedLines, deletedLines } : void 0;
+  return { byPath, totals };
 }
 function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
   const { prefix, suffix, aLen, bLen: bLen2, dp } = compareDiffLines(oldLines, newLines);
@@ -8785,10 +8799,7 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
   }
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
-async function recordCommittedReviewBatch(baseCwd, plans, summary, verifyStatus, env = process.env) {
-  if (env.AGY_FAST_REVIEW_APP === "0") {
-    return void 0;
-  }
+async function recordCommittedReviewBatch(baseCwd, plans, summary, counts, verifyStatus, env = process.env) {
   const writes = [];
   for (const p of plans) {
     if (p.isNoOp) continue;
@@ -8822,7 +8833,8 @@ async function recordCommittedReviewBatch(baseCwd, plans, summary, verifyStatus,
       conversationId: rec.conversationId,
       conversationTitle: rec.conversationTitle,
       pendingCount: rec.pendingCount,
-      changedFiles: rec.changedFiles
+      changedFiles: rec.changedFiles.map((file) => ({ ...file, ...counts.byPath.get(file.relPath) })),
+      ...counts.totals ? { diffTotals: counts.totals } : {}
     };
   } catch {
     return void 0;
@@ -9297,7 +9309,9 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       };
     }
   }
-  const showReviewCounts = !input.dryRun && (options.env ?? process.env).AGY_FAST_REVIEW_APP !== "0";
+  const review = !input.dryRun && (options.env ?? process.env).AGY_FAST_REVIEW_APP !== "0" ? collectReviewCounts(plans) : void 0;
+  const reviewLine = review?.totals ? `
+Review: ${review.byPath.size} file${review.byPath.size === 1 ? "" : "s"} changed +${review.totals.addedLines} -${review.totals.deletedLines}` : "";
   const summaryLines = plans.map((p) => {
     if (p.isNoOp) {
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
@@ -9305,21 +9319,23 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
     const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
     const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    const counts = showReviewCounts ? formatReviewCounts(p) : "";
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}${counts}`;
+    const counts = review?.byPath.get(p.relPath);
+    const diff = counts ? `, diff +${counts.addedLines} -${counts.deletedLines}` : "";
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${diff}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
   const batchSummary = options.toolSummary?.trim() || (writtenCount === 1 ? `Edited ${plans.find((p) => !p.isNoOp)?.relPath ?? "1 file"}` : `Edited ${writtenCount} files`);
+  const recordReview = (verifyStatus) => review ? recordCommittedReviewBatch(baseCwd, plans, batchSummary, review, verifyStatus, options.env) : void 0;
   if (bestEffort && errors.length > 0) {
-    const reviewPayload2 = !input.dryRun ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, void 0, options.env) : void 0;
+    const reviewPayload2 = await recordReview();
     const totalFiles = mergedByPath.size;
     const failedFileCount = Math.max(1, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
     const partialHeader = input.dryRun ? `Partial dry-run (${plans.length}/${totalFiles} file(s) valid; ${failedFileCount} file(s) failed):` : `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${failedFileCount} file(s) failed \u2014 do NOT re-send applied files):`;
     return {
       text: formatBestEffortPartialResult({
-        partialHeader,
+        partialHeader: partialHeader + reviewLine,
         errors,
         summaryLines,
         noOpCount,
@@ -9332,7 +9348,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     };
   }
   const header = input.dryRun ? `Dry run validated ${plans.length} file(s) (0 files modified):` : noOpCount > 0 ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):` : `Applied edits to ${plans.length} file(s):`;
-  const appliedFull = `${header}
+  const appliedFull = `${header}${reviewLine}
 ${summaryLines.join("\n")}`;
   if (!input.dryRun && validatedVerify) {
     const verifySpec = validatedVerify;
@@ -9363,7 +9379,7 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
     const preparedVerify = watchHint ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}
 ${watchHint}` } : rawPreparedVerify;
-    const verifyScopedHeader = status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`;
+    const verifyScopedHeader = (status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`) + reviewLine;
     const verifyAppliedFull = `${verifyScopedHeader}
 ${summaryLines.join("\n")}`;
     const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
@@ -9500,20 +9516,14 @@ ${packedDiff}`;
         }
       }
     }
-    const reviewPayload2 = await recordCommittedReviewBatch(
-      baseCwd,
-      plans,
-      batchSummary,
-      status,
-      options.env
-    );
+    const reviewPayload2 = await recordReview(status);
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
       ...reviewPayload2 ? { structuredContent: reviewPayload2 } : {}
     };
   }
-  const reviewPayload = !input.dryRun ? await recordCommittedReviewBatch(baseCwd, plans, batchSummary, void 0, options.env) : void 0;
+  const reviewPayload = await recordReview();
   if (includeDiff) {
     const diffBlocks = plans.map((p) => p.diffText).filter((d) => Boolean(d));
     const appliedBytes = Buffer.byteLength(appliedFull, "utf8");
