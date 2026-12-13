@@ -275,6 +275,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **高容錯與內聯防磁碟溢寫**：優先呼叫 `rg`（缺失自動回退 Node.js），對常見 `glob` 誤傳（正則 `|` 與裸關鍵詞）自動修正並恢復，預設維持 `≤8.8 KB` UTF-8 內聯上限。
 
 ### 2. `apply_edits` — 原子多處/跨檔案編輯 + 內聯驗證
+- **本輪修改摘要** — Antigravity 回覆末尾的檔案清單預設收合。點選 **N files changed** 展開或收合，點選檔名開啟原始檔案。無須展開即可點選 **Review** 直達 agy-fast 審閱側欄。同一檔案跨批次修改時只列一次，增刪行數留白。所有檔案都有準確行數時才顯示合計。
 - **單次最多 50 個檔案**：預設全記憶體預驗證後原子寫入（任意失配或重疊均不改動磁碟）；大批次可傳 `bestEffort: true` 按檔案原子提交成功項，並對失敗項自動回傳最相近程式碼行與行號漂移提示，便於精準重試。
 - **工作區寫入邊界與屬性保留**：預設強制寫入路徑與 `verify.cwd` 位於目前工作區 `cwd` 內（攔截 `../`、工作區外絕對路徑、軟連結逃逸與 `.git` 中繼資料；確需跨工作區寫入可顯式設 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`）；無損保留 CRLF/混合換行符、UTF-8 BOM、檔案權限與工作區內軟連結；支援 `startLine`/`endLine`（全檔案唯一匹配且偏移 `≤50` 行時自動糾偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 與可選 `+-2` 行緊湊差異輸出 `diff: true`。
 - **可選內聯 `verify`**：寫入檔案後直接執行建置/型別檢查/測試指令，自動過濾 Pino/Bunyan info JSON 與 Maven 尾註噪聲，保留核心報錯根因。

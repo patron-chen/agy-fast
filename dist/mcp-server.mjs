@@ -8425,27 +8425,52 @@ function splitDiffLines(text) {
   }
   return { lines: text.split("\n"), hasTrailingNewline: false };
 }
-function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
-  const ops = [];
+function compareDiffLines(oldLines, newLines) {
   let prefix = 0;
   const minLen = Math.min(oldLines.length, newLines.length);
   while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
-    ops.push({
-      kind: " ",
-      line: oldLines[prefix],
-      oldIdx: oldBase + prefix,
-      newIdx: newBase + prefix
-    });
     prefix++;
   }
   let suffix = 0;
   while (suffix < minLen - prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) {
     suffix++;
   }
+  const aLen = oldLines.length - prefix - suffix;
+  const bLen2 = newLines.length - prefix - suffix;
+  let dp;
+  if (aLen && bLen2 && aLen * bLen2 <= DIFF_LCS_CELL_LIMIT) {
+    const cols = bLen2 + 1;
+    dp = new Int32Array((aLen + 1) * cols);
+    for (let i = aLen - 1; i >= 0; i--) {
+      const row = i * cols;
+      const nextRow = (i + 1) * cols;
+      for (let j = bLen2 - 1; j >= 0; j--) {
+        dp[row + j] = oldLines[prefix + i] === newLines[prefix + j] ? dp[nextRow + j + 1] + 1 : Math.max(dp[nextRow + j], dp[row + j + 1]);
+      }
+    }
+  }
+  return { prefix, suffix, aLen, bLen: bLen2, dp };
+}
+function formatReviewCounts(plan) {
+  if (plan.created) return `, diff +${plan.lineDelta} -0`;
+  if (!plan.originalBuffer || !isUtf8(plan.originalBuffer)) return "";
+  const lines = (text) => splitDiffLines(text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n")).lines;
+  const { aLen, bLen: bLen2, dp } = compareDiffLines(
+    lines(plan.originalBuffer.toString("utf8")),
+    lines(plan.newContent)
+  );
+  if (aLen && bLen2 && !dp) return "";
+  const common = dp?.[0] ?? 0;
+  return `, diff +${bLen2 - common} -${aLen - common}`;
+}
+function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
+  const { prefix, suffix, aLen, bLen: bLen2, dp } = compareDiffLines(oldLines, newLines);
   const aEnd = oldLines.length - suffix;
   const bEnd = newLines.length - suffix;
-  const aLen = aEnd - prefix;
-  const bLen2 = bEnd - prefix;
+  const ops = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ kind: " ", line: oldLines[i], oldIdx: oldBase + i, newIdx: newBase + i });
+  }
   if (aLen > 0 || bLen2 > 0) {
     if (aLen === 0) {
       for (let j = prefix; j < bEnd; j++) {
@@ -8455,22 +8480,8 @@ function computeLineDiffOps(oldLines, newLines, oldBase = 0, newBase = 0) {
       for (let i = prefix; i < aEnd; i++) {
         ops.push({ kind: "-", line: oldLines[i], oldIdx: oldBase + i, newIdx: newBase + prefix });
       }
-    } else if (aLen * bLen2 <= DIFF_LCS_CELL_LIMIT) {
+    } else if (dp) {
       const cols = bLen2 + 1;
-      const dp = new Int32Array((aLen + 1) * cols);
-      for (let i2 = aLen - 1; i2 >= 0; i2--) {
-        const row = i2 * cols;
-        const nextRow = (i2 + 1) * cols;
-        for (let j2 = bLen2 - 1; j2 >= 0; j2--) {
-          if (oldLines[prefix + i2] === newLines[prefix + j2]) {
-            dp[row + j2] = dp[nextRow + j2 + 1] + 1;
-          } else {
-            const down = dp[nextRow + j2];
-            const right = dp[row + j2 + 1];
-            dp[row + j2] = down >= right ? down : right;
-          }
-        }
-      }
       let i = 0;
       let j = 0;
       while (i < aLen && j < bLen2) {
@@ -9286,6 +9297,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       };
     }
   }
+  const showReviewCounts = !input.dryRun && (options.env ?? process.env).AGY_FAST_REVIEW_APP !== "0";
   const summaryLines = plans.map((p) => {
     if (p.isNoOp) {
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
@@ -9293,7 +9305,8 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
     const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
     const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    const counts = showReviewCounts ? formatReviewCounts(p) : "";
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${counts}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;

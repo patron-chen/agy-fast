@@ -2701,6 +2701,28 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
+  it("starts the file list collapsed and keeps Review visible without auto-opening the sidecar", async () =>
+  {
+    const rules = await fs.readFile(path.resolve("rules/AGENTS.md"), "utf8");
+    const rule = rules.split("7. **Turn-end Review summary**")[1]?.split("## Quick Schemas")[0];
+    assert.ok(rule);
+    assert.doesNotMatch(rule, /Modified Files|Review Changes|`NEW`|`MOD`/);
+    assert.match(rule, /across batches/i);
+
+    // A blank line terminates the raw HTML block. Review must work even before expansion.
+    const example = rule.slice(rule.indexOf("<div ")).trim();
+    assert.doesNotMatch(example, /\r?\n\s*\r?\n/);
+    const card = example.match(/^([\s\S]+?)<details>\s*<summary>(.*?)<\/summary>([\s\S]+)<\/details>\s*<\/div>$/);
+    assert.ok(card);
+    const [, visible, summary, rows] = card;
+    assert.ok(visible && summary && rows);
+    assert.ok(visible.includes('<a href="sidecar://agy-fast/review/?auto_open=false">Review</a>'));
+    assert.doesNotMatch(visible + summary, /file:\/\/\//);
+    assert.equal(summary.replace(/<[^>]+>/g, ""), "2 files changed +3 -1");
+    assert.equal(rows.match(/<a href="file:\/\/\/[^"]+">/g)?.length, 2);
+    assert.doesNotMatch(rows, /sidecar:\/\//);
+  });
+
   it("separates whole-file <=800-line reads from ranged read_file guidance in rules/AGENTS.md (#152)", async () => {
     const agentsMd = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
 

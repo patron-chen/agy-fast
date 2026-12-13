@@ -56,6 +56,9 @@ describe("apply_edits", () => {
     });
 
     assert.equal(res.isError, false);
+    assert.match(res.text, /a\.ts: updated \(2 matches\), lines \+0, diff \+2 -2/);
+    assert.match(res.text, /b\.ts: updated \(1 match\), lines \+0, diff \+1 -1/);
+    assert.match(res.text, /nested\/created\.txt: created, lines \+1, diff \+1 -0/);
     assert.equal(
       await fs.readFile(fileA, "utf8"),
       ["const a = 10;", "const b = 2;", "const c = 3;", "const d = 40;"].join("\n"),
@@ -65,6 +68,50 @@ describe("apply_edits", () => {
       await fs.readFile(path.join(tmpDir, "nested", "created.txt"), "utf8"),
       "hello new file\n",
     );
+  });
+
+  it("counts changed lines once per file and omits approximate review counts", async () =>
+  {
+    const file = path.join(tmpDir, "counts.txt");
+    await fs.writeFile(file, "\uFEFFone two\r\nremove\r\nkeep\r\n");
+    const edits = [
+      { path: "counts.txt", hunks: [{ target: "one", replacement: "ONE" }] },
+      { path: "counts.txt", hunks: [{ target: "two", replacement: "TWO" }] },
+    ];
+    const preview = await runApplyEdits({ cwd: tmpDir, edits, dryRun: true });
+    assert.equal(preview.isError, false);
+    assert.doesNotMatch(preview.text, /, diff /);
+
+    const edited = await runApplyEdits({ cwd: tmpDir, edits });
+    assert.equal(edited.isError, false, edited.text);
+    assert.match(edited.text, /counts\.txt: updated \(2 matches\), lines \+0, diff \+1 -1/);
+    assert.equal(edited.text.match(/, diff /g)?.length, 1);
+
+    const deleted = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: "counts.txt", create: "ONE TWO\nkeep\n", overwrite: true }],
+    });
+    assert.equal(deleted.isError, false);
+    assert.match(deleted.text, /lines -1, diff \+0 -1/);
+
+    // The compact diff falls back to a whole-region replacement above its LCS budget.
+    const middle = "shared\n".repeat(250);
+    await fs.writeFile(file, `old\n${middle}old\n`);
+    const wide = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: "counts.txt", create: `new\n${middle}new\n`, overwrite: true }],
+    });
+    assert.equal(wide.isError, false);
+    assert.match(wide.text, /lines \+0/);
+    assert.doesNotMatch(wide.text, /, diff /);
+
+    const disabled = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: "no-review.txt", create: "new\n" }],
+    }, { env: { AGY_FAST_REVIEW_APP: "0" } });
+    assert.equal(disabled.isError, false);
+    assert.match(disabled.text, /created, lines \+1/);
+    assert.doesNotMatch(disabled.text, /, diff /);
   });
 
   it("modifies zero files when any hunk fails across any file (all-or-nothing)", async () => {
@@ -558,7 +605,8 @@ describe("apply_edits", () => {
     assert.equal(partial.isError, true);
     assert.match(partial.text, /Partial edit applied \(1\/2 file\(s\) written; 1 file\(s\) failed/);
     assert.match(partial.text, /retry all intended edits for these failed files/);
-    assert.match(partial.text, /be-ok\.java: updated/);
+    assert.match(partial.text, /be-ok\.java: updated \(1 match\), lines \+0, diff \+1 -1/);
+    assert.equal(partial.text.match(/, diff /g)?.length, 1);
     assert.match(partial.text, /Closest match near line 3/);
     assert.match(partial.text, /Verify skipped/);
     assert.doesNotMatch(partial.text, /SHOULD_NOT_RUN/);
@@ -2040,6 +2088,7 @@ describe("apply_edits", () => {
     });
     assert.equal(singleRes.isError, false);
     assert.match(singleRes.text, /Applied edits to 0 file\(s\) \(1 unchanged\):/);
+    assert.doesNotMatch(singleRes.text, /, diff /);
     assert.match(
       singleRes.text,
       /- noop-only\.ts: unchanged \(no-op: replacement identical to target\)/,
@@ -2460,7 +2509,7 @@ describe("apply_edits", () => {
       });
       assert.equal(bulkDiffRes.isError, false);
       assert.ok(Buffer.byteLength(bulkDiffRes.text, "utf8") <= 8800);
-      assert.match(bulkDiffRes.text, /- big\.ts: updated \(25 matches\), lines \+0/);
+      assert.match(bulkDiffRes.text, /- big\.ts: updated \(25 matches\), lines \+0, diff \+25 -25/);
       assert.match(bulkDiffRes.text, /- created\.ts: created, lines \+1/);
       assert.match(bulkDiffRes.text, /diff truncated to fit 8800B budget/);
 

@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- The turn-end file list now starts collapsed, shows linked filenames, directories and exact line counts when available, and opens the agy-fast side panel only when you click **Review**.
+
+---
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
