@@ -8,6 +8,20 @@ import { createAgyFastServer } from "../src/mcp-server-core.js";
 import { runApplyEdits } from "../src/tools/apply-edits.js";
 import { REVIEW_APP_MIME, REVIEW_APP_URI } from "../src/tools/review-tools.js";
 import {
+  clampFilePaneWidth,
+  COLLAPSE_SNAP_THRESHOLD,
+  DEFAULT_FILE_PANE_WIDTH,
+  getMaxFilePaneWidth,
+  LAYOUT_STORAGE_KEY,
+  loadLayoutPrefs,
+  MIN_DIFF_PANE_WIDTH,
+  MIN_FILE_PANE_WIDTH,
+  RESIZER_WIDTH,
+  resolveDragLayout,
+  saveLayoutPrefs,
+  type StorageLike,
+} from "../src/ui/review-app/layout.js";
+import {
   acceptTrackedFiles,
   bindLatestBatchToConversation,
   buildUnifiedDiffHunks,
@@ -613,6 +627,103 @@ describe("agy-fast Review MCP App & Store", () =>
     {
       await fs.rm(mixWs, { recursive: true, force: true });
       await fs.rm(mixStore, { recursive: true, force: true });
+    }
+  });
+
+  it("computes resizable split pane bounds, snap-collapse/expand, and resilient localStorage prefs", async () =>
+  {
+    // Standard wide container (1200px): 65% ratio bound = 780px
+    assert.equal(getMaxFilePaneWidth(1200), 780);
+    assert.equal(clampFilePaneWidth(360, 1200), 360);
+    assert.equal(clampFilePaneWidth(100, 1200), MIN_FILE_PANE_WIDTH);
+    assert.equal(clampFilePaneWidth(999, 1200), 780);
+
+    // Narrow sidecar container (420px): protect MIN_DIFF_PANE_WIDTH + RESIZER_WIDTH
+    const narrowMax = getMaxFilePaneWidth(420);
+    assert.equal(narrowMax, 420 - MIN_DIFF_PANE_WIDTH - RESIZER_WIDTH);
+    assert.equal(clampFilePaneWidth(360, 420), narrowMax);
+    // Widening back restores the preferred 360px without losing user preference
+    assert.equal(clampFilePaneWidth(360, 900), 360);
+
+    // Snap-to-collapse when dragging below threshold from expanded state
+    const snappedCollapse = resolveDragLayout(COLLAPSE_SNAP_THRESHOLD - 10, 900, false);
+    assert.equal(snappedCollapse.collapsed, true);
+    assert.equal(snappedCollapse.width, null);
+    assert.equal(snappedCollapse.snapPreview, "collapse");
+
+    // Dragging inside normal range updates clamped width
+    const normalDrag = resolveDragLayout(312.6, 900, false);
+    assert.equal(normalDrag.collapsed, false);
+    assert.equal(normalDrag.width, 313);
+    assert.equal(normalDrag.snapPreview, null);
+
+    // Dragging out from collapsed state stays collapsed below threshold and expands at/above threshold
+    const stillCollapsed = resolveDragLayout(COLLAPSE_SNAP_THRESHOLD - 1, 900, true);
+    assert.equal(stillCollapsed.collapsed, true);
+    assert.equal(stillCollapsed.width, null);
+
+    const draggedOpen = resolveDragLayout(COLLAPSE_SNAP_THRESHOLD + 5, 900, true);
+    assert.equal(draggedOpen.collapsed, false);
+    assert.equal(draggedOpen.width, MIN_FILE_PANE_WIDTH);
+    assert.equal(draggedOpen.snapPreview, "expand");
+
+    // Storage round-trip and sandbox/corruption fallbacks
+    const mem = new Map<string, string>();
+    const memStorage: StorageLike = {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) =>
+      {
+        mem.set(k, v);
+      },
+    };
+    saveLayoutPrefs({ filePaneWidth: 340, filePaneCollapsed: true }, memStorage);
+    assert.deepEqual(loadLayoutPrefs(memStorage), {
+      filePaneWidth: 340,
+      filePaneCollapsed: true,
+    });
+
+    // Corrupted JSON and out-of-range values fall back safely
+    mem.set(LAYOUT_STORAGE_KEY, "{not-valid-json");
+    assert.deepEqual(loadLayoutPrefs(memStorage), {
+      filePaneWidth: DEFAULT_FILE_PANE_WIDTH,
+      filePaneCollapsed: false,
+    });
+
+    mem.set(LAYOUT_STORAGE_KEY, JSON.stringify({ filePaneWidth: 10, filePaneCollapsed: "yes" }));
+    assert.deepEqual(loadLayoutPrefs(memStorage), {
+      filePaneWidth: DEFAULT_FILE_PANE_WIDTH,
+      filePaneCollapsed: false,
+    });
+
+    // Throwing storage (sandboxed iframe SecurityError) never throws
+    const blockedStorage: StorageLike = {
+      getItem: () =>
+      {
+        throw new Error("SecurityError");
+      },
+      setItem: () =>
+      {
+        throw new Error("SecurityError");
+      },
+    };
+    assert.doesNotThrow(() => saveLayoutPrefs({ filePaneWidth: 300, filePaneCollapsed: false }, blockedStorage));
+    assert.deepEqual(loadLayoutPrefs(blockedStorage), {
+      filePaneWidth: DEFAULT_FILE_PANE_WIDTH,
+      filePaneCollapsed: false,
+    });
+
+    // Verify bundled HTML outputs include resizable split layout and omit the old 820px stack breakpoint
+    const mcpHtml = await fs.readFile(path.resolve(process.cwd(), "dist", "review-app.html"), "utf8");
+    const sidecarHtml = await fs.readFile(
+      path.resolve(process.cwd(), "sidecars", "review", "review-sidecar.html"),
+      "utf8",
+    );
+    for (const html of [mcpHtml, sidecarHtml])
+    {
+      assert.match(html, /\.pane-resizer/);
+      assert.match(html, /--file-pane-width/);
+      assert.match(html, /\.diff-table-split/);
+      assert.doesNotMatch(html, /@media\s*\(min-width:\s*820px\)/);
     }
   });
 });

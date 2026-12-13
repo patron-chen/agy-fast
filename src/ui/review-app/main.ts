@@ -11,6 +11,16 @@ import {
   highlightCodeLine,
   pathToFileUri,
 } from "./highlight.js";
+import {
+  clampFilePaneWidth,
+  DEFAULT_FILE_PANE_WIDTH,
+  KEYBOARD_RESIZE_STEP,
+  loadLayoutPrefs,
+  MIN_FILE_PANE_WIDTH,
+  resolveDragLayout,
+  saveLayoutPrefs,
+  type StorageLike,
+} from "./layout.js";
 
 interface WorkspaceSummary
 {
@@ -185,6 +195,7 @@ interface UiState
   activeConversationId: string | null;
   activeBatchId: string | null;
   fileFilter: "pending" | "all" | "resolved";
+  filePaneWidth: number;
   filePaneCollapsed: boolean;
   selectedRelPath: string | null;
   diffLayout: "unified" | "split";
@@ -200,6 +211,20 @@ interface UiState
 const isSidecarMode =
   (window as unknown as { __AGY_REVIEW_MODE__?: string }).__AGY_REVIEW_MODE__ === "sidecar";
 
+function getSafeStorage(): StorageLike | null
+{
+  try
+  {
+    return window.localStorage;
+  }
+  catch
+  {
+    return null;
+  }
+}
+
+const initialLayout = loadLayoutPrefs(getSafeStorage());
+
 const state: UiState = {
   mode: isSidecarMode ? "sidecar" : "mcp-app",
   connected: false,
@@ -214,7 +239,8 @@ const state: UiState = {
   activeConversationId: null,
   activeBatchId: null,
   fileFilter: "pending",
-  filePaneCollapsed: false,
+  filePaneWidth: initialLayout.filePaneWidth,
+  filePaneCollapsed: initialLayout.filePaneCollapsed,
   selectedRelPath: null,
   diffLayout: "unified",
   activeDiff: null,
@@ -231,9 +257,52 @@ let toastTimer: number | null = null;
 let postBindRecheckTimer: number | null = null;
 let liveSyncTimer: number | null = null;
 let syncInFlight = false;
+let isResizingPane = false;
 let userPinnedWorkspace = false;
 let userPinnedConversation = false;
 let lastKnownGlobalUpdatedAt = 0;
+
+function persistLayoutPrefs(): void
+{
+  saveLayoutPrefs(
+    {
+      filePaneWidth: state.filePaneWidth,
+      filePaneCollapsed: state.filePaneCollapsed,
+    },
+    getSafeStorage(),
+  );
+}
+
+function getMainBodyWidth(): number
+{
+  const mainBody = document.getElementById("main-body");
+  if (mainBody && mainBody.clientWidth > 0)
+  {
+    return mainBody.clientWidth;
+  }
+  return window.innerWidth || 0;
+}
+
+function getEffectiveFilePaneWidth(): number
+{
+  return clampFilePaneWidth(state.filePaneWidth, getMainBodyWidth());
+}
+
+function applyEffectiveWidthToDom(): void
+{
+  const mainBody = document.getElementById("main-body");
+  if (!mainBody || state.filePaneCollapsed)
+  {
+    return;
+  }
+  const effective = clampFilePaneWidth(state.filePaneWidth, mainBody.clientWidth);
+  mainBody.style.setProperty("--file-pane-width", `${effective}px`);
+  const resizer = document.getElementById("pane-resizer");
+  if (resizer)
+  {
+    resizer.setAttribute("aria-valuenow", String(effective));
+  }
+}
 
 const app = isSidecarMode
   ? null
@@ -1014,7 +1083,7 @@ function renderUnifiedHunk(hunk: DiffHunk, diff: FileDiffResult): string
         }
       </div>
       <div class="diff-table-wrap">
-        <table class="diff-table">
+        <table class="diff-table diff-table-unified">
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
@@ -1112,7 +1181,7 @@ function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
               : ""
           }
         </td>
-        <td class="code-col ${leftCls}" style="width:48%;">${pair.left ? highlightCodeLine(pair.left.content, lang) : ""}</td>
+        <td class="code-col ${leftCls}">${pair.left ? highlightCodeLine(pair.left.content, lang) : ""}</td>
         <td class="gutter split-divider ${rightCls}">${rightLine ?? ""}</td>
         <td class="gutter-action ${rightCls}">
           ${
@@ -1121,7 +1190,7 @@ function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
               : ""
           }
         </td>
-        <td class="code-col ${rightCls}" style="width:48%;">${pair.right ? highlightCodeLine(pair.right.content, lang) : ""}</td>
+        <td class="code-col ${rightCls}">${pair.right ? highlightCodeLine(pair.right.content, lang) : ""}</td>
       </tr>
     `;
 
@@ -1149,7 +1218,15 @@ function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
         }
       </div>
       <div class="diff-table-wrap">
-        <table class="diff-table">
+        <table class="diff-table diff-table-split">
+          <colgroup>
+            <col style="width:40px;" />
+            <col style="width:22px;" />
+            <col style="width:calc(50% - 62px);" />
+            <col style="width:40px;" />
+            <col style="width:22px;" />
+            <col style="width:calc(50% - 62px);" />
+          </colgroup>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
@@ -1450,6 +1527,9 @@ function render(): void
           })
           .join("");
 
+  const effectiveFilePaneWidth = getEffectiveFilePaneWidth();
+  const collapsedBadgeCount = pendingCount > 0 ? pendingCount : visibleFiles.length;
+
   root.innerHTML = `
     <div class="topbar">
       <div class="topbar-row">
@@ -1483,8 +1563,8 @@ function render(): void
       </div>
     </div>
     ${toastHtml}
-    <div class="main-body">
-      <div class="file-pane ${state.filePaneCollapsed ? "collapsed" : ""}">
+    <div class="main-body" id="main-body" style="--file-pane-width:${effectiveFilePaneWidth}px;">
+      <div class="file-pane ${state.filePaneCollapsed ? "collapsed" : ""}" id="file-pane">
         <div class="file-pane-header">
           ${
             state.filePaneCollapsed
@@ -1498,15 +1578,35 @@ function render(): void
                         <button class="${state.fileFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部 (${scopeFiles.length})</button>
                         <button class="${state.fileFilter === "resolved" ? "active" : ""}" data-action="set-filter" data-filter="resolved">已处理 (${resolvedCount})</button>
                       `
-                      : `<span style="font-size:11px;color:var(--fg-2);font-weight:600;">本批次修改 (${visibleFiles.length})</span>`
+                      : `<span style="font-size:11px;color:var(--fg-2);font-weight:600;white-space:nowrap;">本批次修改 (${visibleFiles.length})</span>`
                   }
                 </div>
-                <button class="btn btn-xs" data-action="toggle-file-pane" title="折叠文件列表">▾</button>
+                <button class="btn btn-xs" data-action="toggle-file-pane" title="收起文件列表">◂</button>
               `
           }
         </div>
-        ${state.filePaneCollapsed ? "" : `<div class="file-list">${fileItemsHtml}</div>`}
+        ${
+          state.filePaneCollapsed
+            ? `
+              <div class="file-pane-collapsed-body" data-action="toggle-file-pane" title="点击展开文件列表">
+                <span class="pill ${pendingCount > 0 ? "pill-accent" : ""}">${collapsedBadgeCount}</span>
+                <span class="file-pane-collapsed-label">文件列表</span>
+              </div>
+            `
+            : `<div class="file-list">${fileItemsHtml}</div>`
+        }
       </div>
+      <div
+        class="pane-resizer"
+        id="pane-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整文件列表与 Diff 宽度（双击复位）"
+        aria-valuemin="${MIN_FILE_PANE_WIDTH}"
+        aria-valuenow="${state.filePaneCollapsed ? 0 : effectiveFilePaneWidth}"
+        tabindex="0"
+        title="拖动调整宽度 · 拖至最左收起 · 双击复位默认宽度"
+      ></div>
       ${renderDiffPane()}
     </div>
     ${renderReviewTray()}
@@ -1675,6 +1775,7 @@ function bindGlobalEvents(): void
       }
       case "toggle-file-pane":
         state.filePaneCollapsed = !state.filePaneCollapsed;
+        persistLayoutPrefs();
         render();
         break;
       case "select-file":
@@ -1861,6 +1962,169 @@ function bindGlobalEvents(): void
         break;
     }
   });
+
+  // Resizable split pane drag / double-click reset / keyboard accessibility.
+  root.addEventListener("pointerdown", (ev) =>
+  {
+    const target = (ev.target as HTMLElement | null)?.closest("#pane-resizer") as HTMLElement | null;
+    if (!target || ev.button !== 0) return;
+
+    const mainBody = document.getElementById("main-body");
+    const filePane = document.getElementById("file-pane");
+    if (!mainBody || !filePane) return;
+
+    ev.preventDefault();
+    const pointerId = ev.pointerId;
+    const rect = mainBody.getBoundingClientRect();
+    const containerWidth = rect.width;
+    const wasCollapsed = state.filePaneCollapsed;
+    let latestResult = {
+      collapsed: wasCollapsed,
+      width: wasCollapsed ? null : getEffectiveFilePaneWidth(),
+      snapPreview: null as "collapse" | "expand" | null,
+    };
+    let moved = false;
+
+    isResizingPane = true;
+    document.body.classList.add("is-resizing-pane");
+    target.classList.add("dragging");
+
+    try
+    {
+      target.setPointerCapture(pointerId);
+    }
+    catch
+    {
+      // Ignore if synthetic/unsupported pointer cannot be captured.
+    }
+
+    const onPointerMove = (moveEv: PointerEvent) =>
+    {
+      if (moveEv.pointerId !== pointerId) return;
+      moved = true;
+      const rawWidth = moveEv.clientX - rect.left;
+      const next = resolveDragLayout(rawWidth, containerWidth, wasCollapsed);
+      latestResult = next;
+
+      target.classList.toggle("snap-collapse", next.snapPreview === "collapse");
+      filePane.classList.toggle("collapsed", next.collapsed);
+      if (!next.collapsed && next.width !== null)
+      {
+        mainBody.style.setProperty("--file-pane-width", `${next.width}px`);
+        target.setAttribute("aria-valuenow", String(next.width));
+      }
+      else
+      {
+        target.setAttribute("aria-valuenow", "0");
+      }
+    };
+
+    const finishDrag = (endEv: PointerEvent) =>
+    {
+      if (endEv.pointerId !== pointerId) return;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+
+      isResizingPane = false;
+      document.body.classList.remove("is-resizing-pane");
+      target.classList.remove("dragging", "snap-collapse");
+
+      try
+      {
+        if (target.hasPointerCapture(pointerId))
+        {
+          target.releasePointerCapture(pointerId);
+        }
+      }
+      catch
+      {
+        // Ignore capture release errors.
+      }
+
+      if (!moved) return;
+
+      const collapseChanged = latestResult.collapsed !== state.filePaneCollapsed;
+      state.filePaneCollapsed = latestResult.collapsed;
+      if (!latestResult.collapsed && latestResult.width !== null)
+      {
+        state.filePaneWidth = latestResult.width;
+      }
+      persistLayoutPrefs();
+
+      // Re-render only when collapsed state toggled so file list / collapsed badge DOM syncs.
+      if (collapseChanged)
+      {
+        render();
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+  });
+
+  root.addEventListener("dblclick", (ev) =>
+  {
+    const target = (ev.target as HTMLElement | null)?.closest("#pane-resizer");
+    if (!target) return;
+    ev.preventDefault();
+    state.filePaneCollapsed = false;
+    state.filePaneWidth = DEFAULT_FILE_PANE_WIDTH;
+    persistLayoutPrefs();
+    render();
+  });
+
+  root.addEventListener("keydown", (ev) =>
+  {
+    const target = (ev.target as HTMLElement | null)?.closest("#pane-resizer");
+    if (!target) return;
+
+    const containerWidth = getMainBodyWidth();
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight")
+    {
+      ev.preventDefault();
+      const delta = ev.key === "ArrowRight" ? KEYBOARD_RESIZE_STEP : -KEYBOARD_RESIZE_STEP;
+      const baseWidth = state.filePaneCollapsed
+        ? MIN_FILE_PANE_WIDTH
+        : getEffectiveFilePaneWidth();
+      const wasCollapsed = state.filePaneCollapsed;
+      state.filePaneCollapsed = false;
+      state.filePaneWidth = clampFilePaneWidth(baseWidth + delta, containerWidth);
+      persistLayoutPrefs();
+      if (wasCollapsed)
+      {
+        render();
+      }
+      else
+      {
+        applyEffectiveWidthToDom();
+      }
+    }
+    else if (ev.key === "Enter" || ev.key === " ")
+    {
+      ev.preventDefault();
+      state.filePaneCollapsed = false;
+      state.filePaneWidth = DEFAULT_FILE_PANE_WIDTH;
+      persistLayoutPrefs();
+      render();
+    }
+    else if (ev.key === "Home")
+    {
+      ev.preventDefault();
+      state.filePaneCollapsed = !state.filePaneCollapsed;
+      persistLayoutPrefs();
+      render();
+    }
+  });
+
+  window.addEventListener("resize", () =>
+  {
+    if (!isResizingPane)
+    {
+      applyEffectiveWidthToDom();
+    }
+  });
 }
 
 async function fetchSidecarContext(): Promise<{
@@ -1905,7 +2169,7 @@ async function fetchSidecarContext(): Promise<{
  */
 async function syncLatestSilently(forceCheck = false): Promise<void>
 {
-  if (syncInFlight || !state.connected || state.commentDraft) return;
+  if (syncInFlight || isResizingPane || !state.connected || state.commentDraft) return;
   if (!forceCheck && document.hidden) return;
   syncInFlight = true;
   try

@@ -253,46 +253,30 @@ button, select, textarea, input {
 .toast-warn { background: var(--warn-bg); color: var(--warn); }
 .toast-err { background: var(--err-bg); color: var(--err); }
 
-/* Main workspace area */
+/* Main workspace area: always horizontal split */
 .main-body {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
-}
-
-@media (min-width: 820px) {
-  .main-body {
-    flex-direction: row;
-  }
 }
 
 /* File list panel */
 .file-pane {
   display: flex;
   flex-direction: column;
-  border-bottom: 1px solid var(--bd-1);
+  width: var(--file-pane-width, 270px);
+  min-width: 0;
+  border-right: 1px solid var(--bd-1);
   background: var(--bg-1);
-  max-height: 36vh;
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .file-pane.collapsed {
-  max-height: 34px;
-}
-
-@media (min-width: 820px) {
-  .file-pane {
-    width: 270px;
-    max-height: none;
-    border-bottom: none;
-    border-right: 1px solid var(--bd-1);
-  }
-  .file-pane.collapsed {
-    width: 38px;
-    max-height: none;
-  }
+  width: 38px;
 }
 
 .file-pane-header {
@@ -304,11 +288,51 @@ button, select, textarea, input {
   background: var(--bg-2);
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.file-pane.collapsed .file-pane-header {
+  justify-content: center;
+  padding: 6px 4px;
+}
+
+.file-pane-collapsed-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 4px;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--fg-2);
+  transition: background 0.12s ease;
+}
+
+.file-pane-collapsed-body:hover {
+  background: var(--bg-2);
+}
+
+.file-pane-collapsed-label {
+  writing-mode: vertical-rl;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--fg-3);
 }
 
 .file-filter-tabs {
   display: flex;
-  gap: 3px;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.file-filter-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .file-filter-tabs button {
@@ -316,15 +340,58 @@ button, select, textarea, input {
   background: transparent;
   color: var(--fg-2);
   font-size: 11px;
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .file-filter-tabs button.active {
   background: var(--bg-3);
   color: var(--fg-1);
   font-weight: 600;
+}
+
+/* Draggable split pane handle */
+.pane-resizer {
+  position: relative;
+  width: 6px;
+  margin-left: -3px;
+  margin-right: -3px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  z-index: 10;
+  touch-action: none;
+  outline: none;
+}
+
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.pane-resizer:hover::after,
+.pane-resizer:focus-visible::after,
+.pane-resizer.dragging::after {
+  background: var(--accent);
+}
+
+.pane-resizer.snap-collapse::after {
+  background: var(--warn);
+}
+
+body.is-resizing-pane,
+body.is-resizing-pane * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .file-list {
@@ -499,6 +566,19 @@ button, select, textarea, input {
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.48;
+}
+
+/* Unified diff expands horizontally to longest line so diff highlight fills full scroll width */
+.diff-table-unified {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
+}
+
+/* Split diff uses fixed columns with soft-wrap so left column never bleeds over right column */
+.diff-table-split {
+  width: 100%;
+  min-width: 560px;
   table-layout: fixed;
 }
 
@@ -566,7 +646,13 @@ button, select, textarea, input {
 .code-col {
   padding: 0 8px !important;
   white-space: pre;
-  overflow-x: visible;
+}
+
+.diff-table-split .code-col {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow: hidden;
 }
 
 .split-cell-empty {
