@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Each new reply’s **Review** link opens and pins that turn’s diff, including edits made before and after clarifying questions. Reverting a file or hunk preserves changes from earlier turns. The panel and older links without a batch ID still default to the latest turn with edits.
 - The turn-end file list now starts collapsed, shows linked filenames, directories and exact line counts when available, and opens the agy-fast side panel only when you click **Review**.
 
 ### Fixed

@@ -1,6 +1,7 @@
 import path from "node:path";
 import {
   bindLatestBatchToConversation,
+  finishReviewTurn,
   recordActiveConversationContext,
   recordNativePostEdit,
 } from "./utils/review-store.js";
@@ -11,6 +12,12 @@ interface HookPayload
   hook_event_name?: string;
   conversationId?: string;
   conversation_id?: string;
+  fullyIdle?: boolean;
+  fully_idle?: boolean;
+  terminationReason?: string;
+  termination_reason?: string;
+  transcriptPath?: string;
+  transcript_path?: string;
   lastUserInput?: string;
   last_user_input?: string;
   cwd?: string;
@@ -27,6 +34,7 @@ interface HookPayload
     args?: Record<string, unknown>;
   };
   error?: string;
+  result?: string;
 }
 
 const MAX_STDIN_BYTES = 512 * 1024;
@@ -267,9 +275,10 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
     const baseCwd = payloadCwd || rawWorkspacePaths[0] || "";
     const targetPaths = extractNativeTargetPaths(toolArgs, baseCwd);
     const effectiveWorkspace = resolveEffectiveWorkspace("", payloadCwd, rawWorkspacePaths, targetPaths);
+    let reviewUrl: string | undefined;
     if (effectiveWorkspace && targetPaths.length > 0)
     {
-      await recordNativePostEdit({
+      const recorded = await recordNativePostEdit({
         toolCallId,
         workspacePath: effectiveWorkspace,
         conversationId: conversationId.trim(),
@@ -279,6 +288,7 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
         toolArgs,
         env: process.env,
       });
+      reviewUrl = recorded.reviewUrl;
     }
     await recordActiveConversationContext({
       conversationId: conversationId.trim(),
@@ -287,6 +297,13 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
       workspacePaths: rawWorkspacePaths,
       env: process.env,
     });
+    // Hosts with result support can pass the native edit's link to the model.
+    if (reviewUrl && typeof payload.result === "string")
+    {
+      const result = payload.result ? payload.result + "\n" : "";
+      writeAndExit(JSON.stringify({ overwriteResult: `${result}Review URL: ${reviewUrl}` }) + "\n");
+      return;
+    }
     writeAndExit("{}\n");
     return;
   }
@@ -367,7 +384,19 @@ async function main(): Promise<void>
       (typeof payload.hookEventName === "string" ? payload.hookEventName : "") ||
       (typeof payload.hook_event_name === "string" ? payload.hook_event_name : "");
 
-    // Defensive guard: only handle PostToolUse (or legacy payloads without eventName).
+    // Stop is the loop boundary. PostInvocation also fires for every intermediate reply.
+    if (eventName === "Stop")
+    {
+      const conversationId = (payload.conversationId || payload.conversation_id || "").trim();
+      if (conversationId && (payload.fullyIdle ?? payload.fully_idle) !== false)
+      {
+        const reason = payload.terminationReason ?? payload.termination_reason;
+        const canceled = reason === "USER_CANCELED" || reason === "ERROR";
+        await finishReviewTurn(conversationId, canceled ? undefined : payload.transcriptPath ?? payload.transcript_path);
+      }
+      writeAndExit("{}\n");
+      return;
+    }
     if (eventName && eventName !== "PostToolUse")
     {
       writeAndExit("{}\n");

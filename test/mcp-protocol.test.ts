@@ -257,6 +257,8 @@ describe("MCP Stdio Server end-to-end", () => {
     const edit = byId.get(6)?.result as {
       content: Array<{ text: string }>;
       structuredContent: {
+        batchId: string;
+        reviewUrl: string;
         changedFiles: Array<{ relPath: string; lineDelta: number; addedLines: number; deletedLines: number }>;
         diffTotals: { addedLines: number; deletedLines: number };
       };
@@ -264,6 +266,10 @@ describe("MCP Stdio Server end-to-end", () => {
     const editText = edit.content[0]?.text ?? "";
     assert.match(editText, /Applied edits to 1 file/);
     assert.match(editText, /Review: 1 file changed \+1 -1/);
+    assert.ok(edit.structuredContent.batchId);
+    assert.equal(edit.structuredContent.reviewUrl,
+      `sidecar://agy-fast/review/?auto_open=false&batchId=${edit.structuredContent.batchId}`);
+    assert.ok(editText.includes(`Review URL: ${edit.structuredContent.reviewUrl}`));
     assert.match(editText, /demo\.ts: updated .*lines \+0, diff \+1 -1/);
     const changed = edit.structuredContent.changedFiles[0]!;
     assert.equal(changed.relPath, "demo.ts");
@@ -2732,7 +2738,9 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.ok(card);
     const [, visible, summary, rows] = card;
     assert.ok(visible && summary && rows);
-    assert.ok(visible.includes('<a href="sidecar://agy-fast/review/?auto_open=false">Review</a>'));
+    assert.ok(visible.includes('<a href="REVIEW_URL">Review</a>'));
+    assert.match(rule, /Replace `REVIEW_URL`.*`reviewUrl`.*this turn.*`batchId`/);
+    assert.match(rule, /Only if no write supplied a link, use `sidecar:\/\/agy-fast\/review\/\?auto_open=false`/);
     assert.doesNotMatch(visible + summary, /file:\/\/\//);
     assert.equal(summary.replace(/<[^>]+>/g, ""), "2 files changed +3 -1");
     assert.equal(rows.match(/<a href="file:\/\/\/[^"]+">/g)?.length, 2);

@@ -6,10 +6,11 @@ import {
   acceptTrackedFiles,
   clearWorkspaceHistory,
   deleteReviewComment,
-  findWorkspaceByConversation,
+  findReviewContext,
   getFileDiff,
   getWorkspaceStateView,
   listTrackedWorkspaces,
+  reviewScopeFromArgs,
   revertTrackedFile,
   revertTrackedHunk,
   setFileReviewed,
@@ -89,15 +90,13 @@ async function dispatchReviewMethod(
             ? "conversation"
             : "cumulative";
       const batchId = typeof args.batchId === "string" ? args.batchId : undefined;
-      const conversationId =
-        typeof args.conversationId === "string" ? args.conversationId : undefined;
       const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
       const diff = await getFileDiff({
         workspaceId,
         relPath,
         mode,
         ...(batchId ? { batchId } : {}),
-        ...(conversationId ? { conversationId } : {}),
+        ...reviewScopeFromArgs(args),
         contextLines,
         env: process.env,
       });
@@ -113,6 +112,7 @@ async function dispatchReviewMethod(
         workspaceId,
         relPath,
         force,
+        ...reviewScopeFromArgs(args),
         env: process.env,
       })) as unknown as Record<string, unknown>;
     }
@@ -124,15 +124,13 @@ async function dispatchReviewMethod(
       const hunkIndex = typeof args.hunkIndex === "number" ? Math.trunc(args.hunkIndex) : -1;
       const expectedHeader =
         typeof args.expectedHeader === "string" ? args.expectedHeader : undefined;
-      const conversationId =
-        typeof args.conversationId === "string" ? args.conversationId : undefined;
       const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
       return (await revertTrackedHunk({
         workspaceId,
         relPath,
         hunkIndex,
         ...(expectedHeader ? { expectedHeader } : {}),
-        ...(conversationId ? { conversationId } : {}),
+        ...reviewScopeFromArgs(args),
         contextLines,
         env: process.env,
       })) as unknown as Record<string, unknown>;
@@ -147,6 +145,7 @@ async function dispatchReviewMethod(
         workspaceId,
         relPath,
         reviewed,
+        ...reviewScopeFromArgs(args),
         env: process.env,
       })) as unknown as Record<string, unknown>;
     }
@@ -160,6 +159,7 @@ async function dispatchReviewMethod(
       return (await acceptTrackedFiles({
         workspaceId,
         ...(relPaths ? { relPaths } : {}),
+        ...reviewScopeFromArgs(args),
         env: process.env,
       })) as unknown as Record<string, unknown>;
     }
@@ -242,9 +242,11 @@ app.api("/api/context", async (rawData) =>
   const convId =
     (typeof data.conversationId === "string" ? data.conversationId.trim() : "") ||
     (typeof app.config?.conversationId === "string" ? app.config.conversationId.trim() : "");
-  const matched = convId ? await findWorkspaceByConversation(convId, process.env) : null;
+  const batchId = typeof data.batchId === "string" ? data.batchId.trim() : "";
+  const matched = await findReviewContext(convId, batchId);
   return {
-    conversationId: convId || null,
+    conversationId: matched?.conversationId ?? (convId || null),
+    turnId: matched?.turnId ?? null,
     workspaceId: matched?.workspaceId ?? null,
     workspacePath: matched?.workspacePath ?? null,
   };

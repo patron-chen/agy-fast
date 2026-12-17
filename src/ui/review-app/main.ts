@@ -87,9 +87,8 @@ interface ConversationFileSummary
   commentCount: number;
 }
 
-interface ConversationSummary
+interface ReviewSummary
 {
-  conversationId: string;
   title: string;
   startedAt: number;
   updatedAt: number;
@@ -99,6 +98,17 @@ interface ConversationSummary
   pendingCount: number;
   reviewedCount: number;
   files: ConversationFileSummary[];
+}
+
+interface TurnSummary extends ReviewSummary
+{
+  turnId: string;
+}
+
+interface ConversationSummary extends ReviewSummary
+{
+  conversationId: string;
+  turns: TurnSummary[];
 }
 
 interface ReviewComment
@@ -153,6 +163,7 @@ interface FileDiffResult
   mode: "conversation" | "cumulative" | "batch";
   batchId?: string;
   conversationId?: string;
+  turnId?: string;
   isLiveLatest?: boolean;
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
@@ -193,6 +204,7 @@ interface UiState
   workspaceState: WorkspaceStateView | null;
   viewMode: "conversation" | "cumulative" | "batch";
   activeConversationId: string | null;
+  pinnedTurnId: string | null;
   activeBatchId: string | null;
   fileFilter: "pending" | "all" | "resolved";
   filePaneWidth: number;
@@ -208,8 +220,17 @@ interface UiState
   trayExpanded: boolean;
 }
 
-const isSidecarMode =
-  (window as unknown as { __AGY_REVIEW_MODE__?: string }).__AGY_REVIEW_MODE__ === "sidecar";
+const host = window as Window & {
+  __AGY_REVIEW_MODE__?: string;
+  __ANTIGRAVITY_SIDECAR_SEARCH__?: string;
+  sidecar?: { conversationId?: string; fetch?: typeof fetch };
+};
+const isSidecarMode = host.__AGY_REVIEW_MODE__ === "sidecar";
+
+function sidecarFetch(url: string, options?: RequestInit): Promise<Response>
+{
+  return host.sidecar?.fetch ? host.sidecar.fetch(url, options) : fetch(url, options);
+}
 
 function getSafeStorage(): StorageLike | null
 {
@@ -237,6 +258,7 @@ const state: UiState = {
   workspaceState: null,
   viewMode: "conversation",
   activeConversationId: null,
+  pinnedTurnId: null,
   activeBatchId: null,
   fileFilter: "pending",
   filePaneWidth: initialLayout.filePaneWidth,
@@ -260,6 +282,8 @@ let syncInFlight = false;
 let isResizingPane = false;
 let userPinnedWorkspace = false;
 let userPinnedConversation = false;
+let lastSidecarBatchId: string | undefined;
+let missingReviewLink = false;
 
 function persistLayoutPrefs(): void
 {
@@ -381,7 +405,7 @@ async function callServer<T>(
   {
     try
     {
-      const resp = await fetch("/api/rpc", {
+      const resp = await sidecarFetch("/api/rpc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ method: name, args }),
@@ -473,6 +497,24 @@ function getActiveConversation(): ConversationSummary | null
   );
 }
 
+function getActiveTurn(): TurnSummary | undefined
+{
+  const turns = getActiveConversation()?.turns;
+  if (state.pinnedTurnId === "all" && turns && turns.length > 1) return undefined;
+  return turns?.find((t) => t.turnId === state.pinnedTurnId) ?? turns?.[0];
+}
+
+function getConversationScope(): ReviewSummary | null
+{
+  return getActiveTurn() ?? getActiveConversation();
+}
+
+function selectedScope(): { conversationId?: string; turnId?: string }
+{
+  if (state.viewMode !== "conversation" || !state.activeConversationId) return {};
+  return { conversationId: state.activeConversationId, turnId: getActiveTurn()?.turnId };
+}
+
 function getVisibleFiles(): Array<{
   relPath: string;
   absPath: string;
@@ -480,6 +522,7 @@ function getVisibleFiles(): Array<{
   reviewed: boolean;
   created: boolean;
   source?: "fast" | "native" | "mixed";
+  isLiveLatest?: boolean;
   externallyModified: boolean;
   deletedOnDisk: boolean;
   addedLines: number;
@@ -494,7 +537,7 @@ function getVisibleFiles(): Array<{
 
   if (state.viewMode === "conversation")
   {
-    const conv = getActiveConversation();
+    const conv = getConversationScope();
     if (!conv) return [];
     return conv.files.filter((f) =>
     {
@@ -604,12 +647,20 @@ async function loadWorkspaceState(
   {
     nextConvId = convList[0]?.conversationId ?? null;
   }
+  if (nextConvId !== state.activeConversationId) state.pinnedTurnId = null;
   state.activeConversationId = nextConvId;
+  const turns = getActiveConversation()?.turns ?? [];
+  if (state.pinnedTurnId && (state.pinnedTurnId === "all"
+    ? turns.length < 2
+    : !turns.some((t) => t.turnId === state.pinnedTurnId)))
+  {
+    state.pinnedTurnId = null;
+  }
 
   // Auto-switch filter if pending is empty in current scope but resolved files exist.
   const activeScopeFiles =
     state.viewMode === "conversation"
-      ? (getActiveConversation()?.files ?? [])
+      ? (getConversationScope()?.files ?? [])
       : state.workspaceState.files;
   const activeScopePending = activeScopeFiles.filter((f) => f.status === "pending").length;
   if (state.fileFilter === "pending" && activeScopePending === 0 && activeScopeFiles.length > 0)
@@ -648,22 +699,25 @@ async function loadSelectedDiff(): Promise<void>
   }
 
   const batchId = mode === "batch" ? state.activeBatchId ?? undefined : undefined;
-  const conversationId = mode === "conversation" ? state.activeConversationId ?? undefined : undefined;
+  const { conversationId, turnId } = selectedScope();
   // Leave the current diff visible until fresh data for the same selection is ready.
   const sameDiff =
     activeDiff?.workspaceId === workspaceId &&
     activeDiff.relPath === relPath &&
     activeDiff.mode === mode &&
     activeDiff.batchId === batchId &&
-    activeDiff.conversationId === conversationId;
+    activeDiff.conversationId === conversationId &&
+    activeDiff.turnId === turnId;
   if (!sameDiff)
   {
+    state.pendingRevertConflict = null;
+    clearArmedAction();
     state.diffLoading = true;
     render();
   }
 
   const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", {
-    workspaceId, relPath, mode, batchId, conversationId, contextLines: 3,
+    workspaceId, relPath, mode, batchId, conversationId, turnId, contextLines: 3,
   });
   state.activeDiff = data?.diff ?? null;
   state.diffLoading = false;
@@ -703,6 +757,7 @@ async function handleToggleReviewed(relPath: string, reviewed: boolean): Promise
   if (!state.activeWorkspaceId) return;
   const res = await callServer<{ ok: boolean }>("review_set_reviewed", {
     workspaceId: state.activeWorkspaceId,
+    ...selectedScope(),
     relPath,
     reviewed,
   });
@@ -717,6 +772,7 @@ async function handleAccept(relPaths?: string[]): Promise<void>
   if (!state.activeWorkspaceId) return;
   const res = await callServer<{ ok: boolean; acceptedCount: number }>("review_accept", {
     workspaceId: state.activeWorkspaceId,
+    ...selectedScope(),
     ...(relPaths ? { relPaths } : {}),
   });
   if (res?.ok)
@@ -736,6 +792,7 @@ async function handleRevertFile(relPath: string, force = false): Promise<void>
     message: string;
   }>("review_revert_file", {
     workspaceId: state.activeWorkspaceId,
+    ...selectedScope(),
     relPath,
     force,
   });
@@ -771,9 +828,7 @@ async function handleRevertHunk(hunkIndex: number, expectedHeader: string): Prom
     relPath: state.selectedRelPath,
     hunkIndex,
     expectedHeader,
-    ...(state.viewMode === "conversation" && state.activeConversationId
-      ? { conversationId: state.activeConversationId }
-      : {}),
+    ...selectedScope(),
     contextLines: 3,
   });
   if (!res) return;
@@ -1268,6 +1323,8 @@ function renderDiffPane(): string
       : "";
 
   const statusBadges: string[] = [];
+  const historical = diff.mode === "conversation" && diff.isLiveLatest === false;
+  if (historical) statusBadges.push(`<span class="pill" title="历史快照只读。可在整个会话或累计总 Diff 中处理待审文件。">历史快照</span>`);
   if (diff.created) statusBadges.push(`<span class="pill pill-ok">NEW</span>`);
   if (diff.status === "accepted") statusBadges.push(`<span class="pill pill-accent">已 Accept</span>`);
   if (diff.status === "reverted") statusBadges.push(`<span class="pill">已 Revert</span>`);
@@ -1334,11 +1391,11 @@ function renderDiffPane(): string
           }
           <button class="btn btn-xs" data-action="open-file-comment">+ 文件批注</button>
           ${
-            diff.status === "pending"
+            diff.status === "pending" && !historical
               ? `
                 <button class="btn btn-xs" data-action="toggle-reviewed-active">${diff.reviewed ? "取消已审" : "标记已审"}</button>
                 <button class="btn btn-xs btn-ok" data-action="accept-active">Accept</button>
-                <button class="btn btn-xs btn-danger" data-action="revert-file">${isRevertArmed ? "确认撤销整个文件？" : "Revert 文件"}</button>
+                <button class="btn btn-xs btn-danger" data-action="revert-file">${isRevertArmed ? (diff.turnId ? "确认撤销本轮修改？" : "确认撤销整个文件？") : (diff.turnId ? "Revert 本轮" : "Revert 文件")}</button>
               `
               : ""
           }
@@ -1418,14 +1475,26 @@ function render(preserveScroll = false): void
 {
   const root = document.getElementById("app");
   if (!root) return;
+  if (missingReviewLink)
+  {
+    root.innerHTML = `<div class="empty-state">
+      <div class="empty-title">找不到这轮修改</div>
+      <div class="empty-sub">这条 Review 链接对应的记录可能已清理。</div>
+      <button class="btn" data-action="open-latest">查看最新修改</button>
+    </div>`;
+    return;
+  }
 
   const ws = state.workspaceState;
   const activeConv = getActiveConversation();
+  const activeTurn = getActiveTurn();
   const convList = ws?.conversations ?? [];
+  const turns = activeConv?.turns ?? [];
   const scopeFiles =
     state.viewMode === "conversation"
-      ? (activeConv?.files ?? [])
+      ? (getConversationScope()?.files ?? [])
       : (ws?.files ?? []);
+  const canAccept = scopeFiles.some((f) => f.status === "pending" && (!("isLiveLatest" in f) || f.isLiveLatest));
   const pendingCount = scopeFiles.filter((f) => f.status === "pending").length;
   const reviewedCount = scopeFiles.filter((f) => f.status === "pending" && f.reviewed).length;
   const resolvedCount = scopeFiles.filter((f) => f.status !== "pending").length;
@@ -1435,15 +1504,28 @@ function render(preserveScroll = false): void
   const conversationSelector =
     state.viewMode === "conversation" && convList.length > 0
       ? `
-        <select class="select" id="conversation-select" style="max-width:100%;flex:1;">
+        <select class="select" id="conversation-select" aria-label="会话" style="max-width:100%;flex:1 1 140px;">
           ${convList
             .map((c) =>
             {
-              const batchNote = c.batchCount > 1 ? ` · 合并 ${c.batchCount} 批` : " · 1 批";
-              const label = `${c.title} · ${c.fileCount} 文件${batchNote} · ${formatTimeShort(c.updatedAt)}`;
+              const label = `${c.title} · ${c.turns?.length ?? 1} 轮 · ${formatTimeShort(c.updatedAt)}`;
               return `<option value="${escapeHtml(c.conversationId)}" ${c.conversationId === activeConv?.conversationId ? "selected" : ""}>${escapeHtml(label)}</option>`;
             })
             .join("")}
+        </select>
+      `
+      : "";
+
+  const turnSelector =
+    state.viewMode === "conversation" && turns.length > 0
+      ? `
+        <select class="select" id="turn-select" aria-label="修改轮次" style="max-width:100%;flex:2 1 220px;">
+          ${turns.map((turn, i) =>
+          {
+            const label = `第 ${turns.length - i} 轮${i === 0 ? "（最新）" : ""} · ${turn.title} · ${turn.fileCount} 文件 · ${turn.batchCount} 批 · ${formatTimeShort(turn.startedAt)}`;
+            return `<option value="${escapeHtml(turn.turnId)}" ${turn.turnId === activeTurn?.turnId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+          }).join("")}
+          ${turns.length > 1 ? `<option value="all" ${!activeTurn ? "selected" : ""}>整个会话 · ${activeConv?.fileCount} 文件</option>` : ""}
         </select>
       `
       : "";
@@ -1494,7 +1576,7 @@ function render(preserveScroll = false): void
             return `
               <div class="file-item ${selected} status-${f.status}" data-action="select-file" data-rel-path="${escapeHtml(f.relPath)}">
                 ${
-                  state.viewMode !== "batch" && f.status === "pending"
+                  state.viewMode !== "batch" && f.status === "pending" && f.isLiveLatest !== false
                     ? `<input type="checkbox" class="file-check" title="标记已审阅" data-action="toggle-reviewed" data-rel-path="${escapeHtml(f.relPath)}" ${f.reviewed ? "checked" : ""} />`
                     : ""
                 }
@@ -1539,9 +1621,9 @@ function render(preserveScroll = false): void
         <div class="topbar-group">
           <button class="btn btn-xs" data-action="refresh">刷新</button>
           ${
-            pendingCount > 0
+            canAccept
               ? state.viewMode === "conversation"
-                ? `<button class="btn btn-xs btn-ok" data-action="accept-scope">Accept 本对话</button>`
+                ? `<button class="btn btn-xs btn-ok" data-action="accept-scope">Accept ${activeTurn ? "本轮" : "本会话"}</button>`
                 : `<button class="btn btn-xs btn-ok" data-action="accept-all">Accept 全部</button>`
               : ""
           }
@@ -1550,11 +1632,12 @@ function render(preserveScroll = false): void
       </div>
       <div class="topbar-row">
         <div class="segmented">
-          <button class="${state.viewMode === "conversation" ? "active" : ""}" data-action="set-view-mode" data-mode="conversation">按对话 (${convList.length})</button>
+          <button class="${state.viewMode === "conversation" ? "active" : ""}" data-action="set-view-mode" data-mode="conversation">按轮次 (${turns.length})</button>
           <button class="${state.viewMode === "cumulative" ? "active" : ""}" data-action="set-view-mode" data-mode="cumulative">累计总 Diff</button>
           <button class="${state.viewMode === "batch" ? "active" : ""}" data-action="set-view-mode" data-mode="batch">按批次 (${ws?.batches.length ?? 0})</button>
         </div>
         ${conversationSelector}
+        ${turnSelector}
         ${batchSelector}
       </div>
     </div>
@@ -1662,28 +1745,33 @@ function bindGlobalEvents(): void
         state.activeWorkspaceId = wsId;
         state.selectedRelPath = null;
         state.activeConversationId = null;
+        state.pinnedTurnId = null;
         state.activeBatchId = null;
         void loadWorkspaceState(wsId);
       }
       return;
     }
-    if (target.id === "conversation-select")
+    if (target.id === "conversation-select" || target.id === "turn-select")
     {
-      const convId = (target as HTMLSelectElement).value;
-      if (convId)
+      const value = (target as HTMLSelectElement).value;
+      if (!value) return;
+      if (target.id === "conversation-select")
       {
-        userPinnedConversation = convId !== state.workspaceState?.conversations?.[0]?.conversationId;
-        state.activeConversationId = convId;
-        const conv = getActiveConversation();
-        if (conv && state.fileFilter === "pending" && conv.pendingCount === 0 && conv.files.length > 0)
-        {
-          state.fileFilter = "all";
-        }
-        const visible = getVisibleFiles();
-        state.selectedRelPath = visible[0]?.relPath ?? null;
-        render();
-        void loadSelectedDiff();
+        state.activeConversationId = value;
+        state.pinnedTurnId = null;
       }
+      else
+      {
+        // Following the newest turn is the default. Only pin history on explicit selection.
+        state.pinnedTurnId = value === getActiveConversation()?.turns?.[0]?.turnId ? null : value;
+      }
+      userPinnedConversation = Boolean(state.pinnedTurnId) ||
+        state.activeConversationId !== state.workspaceState?.conversations?.[0]?.conversationId;
+      state.fileFilter = "all";
+      const visible = getVisibleFiles();
+      state.selectedRelPath = visible.find((f) => f.relPath === state.selectedRelPath)?.relPath ??
+        visible[0]?.relPath ?? null;
+      void loadSelectedDiff();
       return;
     }
     if (target.id === "batch-select")
@@ -1725,9 +1813,10 @@ function bindGlobalEvents(): void
 
     switch (action)
     {
+      case "open-latest":
+        void openSidecarReview("latest");
+        break;
       case "refresh":
-        userPinnedWorkspace = false;
-        userPinnedConversation = false;
         void loadWorkspaces();
         break;
       case "accept-all":
@@ -1735,9 +1824,9 @@ function bindGlobalEvents(): void
         break;
       case "accept-scope":
       {
-        const conv = getActiveConversation();
+        const conv = getConversationScope();
         const pendingRelPaths = (conv?.files ?? [])
-          .filter((f) => f.status === "pending")
+          .filter((f) => f.status === "pending" && f.isLiveLatest)
           .map((f) => f.relPath);
         if (pendingRelPaths.length > 0)
         {
@@ -2134,40 +2223,70 @@ function bindGlobalEvents(): void
   });
 }
 
-async function fetchSidecarContext(): Promise<{
+interface SidecarContext
+{
   conversationId?: string;
   workspaceId?: string;
-}>
+  turnId?: string;
+}
+
+function sidecarParam(name: string): string | undefined
 {
-  const rawSearch =
-    (typeof (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__?: string }).__ANTIGRAVITY_SIDECAR_SEARCH__ === "string"
-      ? (window as unknown as { __ANTIGRAVITY_SIDECAR_SEARCH__: string }).__ANTIGRAVITY_SIDECAR_SEARCH__
-      : location.search) || "";
-  const searchParams = new URLSearchParams(rawSearch);
-  const queryConvId = searchParams.get("conversationId")?.trim() || "";
-  let conversationId: string | undefined = queryConvId || undefined;
-  let workspaceId: string | undefined;
+  const params = new URLSearchParams(host.__ANTIGRAVITY_SIDECAR_SEARCH__ || location.search);
+  return params.get(name)?.trim() || undefined;
+}
+
+async function fetchSidecarContext(batchId?: string): Promise<SidecarContext>
+{
+  const conversationId = sidecarParam("conversationId") || host.sidecar?.conversationId;
+  const query = new URLSearchParams();
+  if (conversationId) query.set("conversationId", conversationId);
+  if (batchId) query.set("batchId", batchId);
   try
   {
-    const ctxUrl = queryConvId
-      ? `/api/context?conversationId=${encodeURIComponent(queryConvId)}`
-      : "/api/context";
-    const resp = await fetch(ctxUrl);
+    const resp = await sidecarFetch(query.size ? `/api/context?${query}` : "/api/context");
     if (resp.ok)
     {
-      const ctx = (await resp.json()) as {
-        conversationId?: string | null;
-        workspaceId?: string | null;
+      const ctx = await resp.json() as SidecarContext;
+      return {
+        conversationId: ctx.conversationId || conversationId,
+        workspaceId: ctx.workspaceId || undefined,
+        turnId: ctx.turnId || undefined,
       };
-      if (ctx.conversationId) conversationId = ctx.conversationId;
-      if (ctx.workspaceId) workspaceId = ctx.workspaceId;
     }
   }
   catch
   {
-    // Fall back gracefully.
+    // Only an unscoped entry can safely fall back to the host conversation.
   }
-  return { conversationId, workspaceId };
+  return { conversationId };
+}
+
+async function openSidecarReview(target: "link" | "latest"): Promise<void>
+{
+  lastSidecarBatchId = sidecarParam("batchId");
+  const batchId = target === "link" ? lastSidecarBatchId : undefined;
+  const ctx = await fetchSidecarContext(batchId);
+  missingReviewLink = Boolean(batchId && (!ctx.workspaceId || !ctx.conversationId || !ctx.turnId));
+  userPinnedWorkspace = Boolean(batchId);
+  userPinnedConversation = Boolean(batchId);
+  state.viewMode = "conversation";
+  state.fileFilter = batchId ? "all" : "pending";
+  state.activeWorkspaceId = ctx.workspaceId ?? null;
+  state.workspaceState = null;
+  state.activeConversationId = ctx.conversationId ?? null;
+  state.pinnedTurnId = ctx.turnId ?? null;
+  state.activeBatchId = batchId ?? null;
+  state.selectedRelPath = null;
+  state.activeDiff = null;
+  state.pendingRevertConflict = null;
+  clearArmedAction();
+  if (missingReviewLink)
+  {
+    render();
+    return;
+  }
+  await loadWorkspaces(ctx.workspaceId, undefined, ctx.conversationId);
 }
 
 /**
@@ -2180,7 +2299,15 @@ async function syncLatestSilently(): Promise<void>
   syncInFlight = true;
   try
   {
-    const ctx = isSidecarMode ? await fetchSidecarContext() : {};
+    // A reused panel can receive a new reply link without any change to the files.
+    // Consume it once so polling never overrides a later manual selection.
+    if (isSidecarMode && sidecarParam("batchId") !== lastSidecarBatchId)
+    {
+      await openSidecarReview("link");
+      return;
+    }
+    if (missingReviewLink) return;
+    const ctx = isSidecarMode && !userPinnedWorkspace ? await fetchSidecarContext() : {};
     const data = await callServer<{ workspaces: WorkspaceSummary[] }>("review_list_workspaces");
     if (!data) return;
     const { workspaces } = data;
@@ -2230,6 +2357,7 @@ async function syncLatestSilently(): Promise<void>
     {
       userPinnedConversation = false;
       state.activeConversationId = null;
+      state.pinnedTurnId = null;
     }
     else if (!userPinnedConversation && activeWsAdvanced && !preferredConvId)
     {
@@ -2254,6 +2382,7 @@ function startLiveSync(): void
   // Returning to the tab checks for changes just like a regular poll.
   const check = () => void syncLatestSilently();
   window.addEventListener("focus", check);
+  window.addEventListener("popstate", check);
   document.addEventListener("visibilitychange", check);
   if (liveSyncTimer !== null)
   {
@@ -2265,8 +2394,7 @@ function startLiveSync(): void
 async function bootstrapSidecar(): Promise<void>
 {
   state.connected = true;
-  const ctx = await fetchSidecarContext();
-  await loadWorkspaces(ctx.workspaceId, undefined, ctx.conversationId);
+  await openSidecarReview("link");
   startLiveSync();
 }
 
@@ -2301,6 +2429,7 @@ async function bootstrap(): Promise<void>
     {
       userPinnedWorkspace = false;
       userPinnedConversation = false;
+      state.pinnedTurnId = null;
       state.viewMode = "conversation";
       state.fileFilter = "pending";
     }

@@ -1,4 +1,4 @@
-// agy-fast PostToolUse Review Conversation Hook (bundled zero-dependency ESM)
+// agy-fast PostToolUse + Stop Review Hook (bundled zero-dependency ESM)
 
 
 // src/review-hook.ts
@@ -7,7 +7,7 @@ import path4 from "node:path";
 // src/utils/review-store.ts
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs2 } from "node:fs";
+import { promises as fs3 } from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
 
@@ -43,8 +43,42 @@ function toPosixPath(p) {
   return p.split(path.sep).join("/");
 }
 
+// src/utils/review-turns.ts
+import { promises as fs } from "node:fs";
+function awaitsAnswer(step) {
+  if (step.tool_calls?.some((call) => call.name === "ask_question")) return true;
+  const text = step.content?.trim() ?? "";
+  return /[?？]$/.test(text) && !text.includes("sidecar://agy-fast/review/");
+}
+async function readTurnTimeline(file) {
+  const starts = [];
+  let waiting = false;
+  let canStart = true;
+  const raw = file ? await fs.readFile(file, "utf8").catch(() => "") : "";
+  for (const line of raw.split("\n")) {
+    if (!line.includes("USER_INPUT") && !line.includes("PLANNER_RESPONSE")) continue;
+    try {
+      const step = JSON.parse(line);
+      if (step.type === "PLANNER_RESPONSE") {
+        waiting = awaitsAnswer(step);
+        canStart = !waiting && step.status === "DONE" && !step.tool_calls?.length && Boolean(step.content?.trim());
+      } else if (step.type === "USER_INPUT") {
+        const timestamp = Date.parse(step.created_at ?? "");
+        if (canStart && Number.isFinite(timestamp)) {
+          const prompt = step.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1]?.trim();
+          starts.push({ timestamp, prompt: prompt?.slice(0, 240) });
+        }
+        waiting = false;
+        canStart = false;
+      }
+    } catch {
+    }
+  }
+  return { starts, waiting };
+}
+
 // src/utils/session-workspace.ts
-import fs from "node:fs";
+import fs2 from "node:fs";
 import path2 from "node:path";
 
 // src/utils/exec-utils.ts
@@ -90,7 +124,7 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 function canonicalizeDirSync(dirPath) {
   const resolved = path2.resolve(dirPath);
   try {
-    return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+    return typeof fs2.realpathSync.native === "function" ? fs2.realpathSync.native(resolved) : fs2.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -178,7 +212,7 @@ function formatConversationTitle(conversationId, userInput, fallbackSummary) {
 }
 async function readActiveConversationFile(storeRoot) {
   try {
-    const raw = await fs2.readFile(activeConversationsPath(storeRoot), "utf8");
+    const raw = await fs3.readFile(activeConversationsPath(storeRoot), "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && parsed.version === 1 && parsed.byWorkspace && typeof parsed.byWorkspace === "object") {
       return parsed;
@@ -265,6 +299,37 @@ async function resolveActiveConversation(storeRoot, workspaceId, fallbackSummary
     conversationTitle: formatConversationTitle("default", void 0, fallbackSummary)
   };
 }
+function resolveTurnId(batches, conversationId, batchId) {
+  for (let i = batches.length - 1; i >= 0; i--) {
+    const prev = batches[i];
+    if ((prev.conversationId || "default") !== conversationId) continue;
+    if (prev.turnId && !prev.turnEnded) return prev.turnId;
+    break;
+  }
+  return batchId;
+}
+async function finishReviewTurn(conversationId, transcriptPath, env = process.env) {
+  const storeRoot = resolveReviewStoreRoot(env);
+  const ids = await fs3.readdir(path3.join(storeRoot, "workspaces")).catch(() => []);
+  let timeline;
+  for (const id of ids) {
+    await withWorkspaceLock(id, async () => {
+      const state = await readWorkspaceState(storeRoot, id);
+      if (!state) return;
+      const batches = state.batches.filter((b) => b.conversationId === conversationId);
+      const last = batches.at(-1);
+      if (!last?.turnId || last.turnEnded) return;
+      timeline ??= await readTurnTimeline(transcriptPath);
+      if (timeline.waiting) return;
+      const turn = batches.filter((b) => b.turnId === last.turnId);
+      const first = turn[0];
+      const request = timeline.starts.filter((s) => s.timestamp <= first.timestamp).at(-1);
+      if (request?.prompt) first.userPrompt = request.prompt;
+      for (const batch of turn) batch.turnEnded = true;
+      await writeWorkspaceState(storeRoot, state);
+    });
+  }
+}
 async function bindLatestBatchToConversation(options) {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
@@ -320,35 +385,35 @@ async function bindLatestBatchToConversation(options) {
       (b) => b.conversationId === conversationId && b.conversationTitle && !b.conversationTitle.startsWith("\u5BF9\u8BDD ")
     );
     const title = existingConvBatch?.conversationTitle ?? formatConversationTitle(conversationId, options.lastUserInput, matchedBatch.summary);
+    const previous = state.batches.slice(0, state.batches.indexOf(matchedBatch));
+    matchedBatch.turnId = resolveTurnId(previous, conversationId, matchedBatch.batchId);
     matchedBatch.conversationId = conversationId;
     matchedBatch.conversationTitle = title;
     matchedBatch.conversationBound = true;
     if (options.hookCallId) {
       matchedBatch.hookCallId = options.hookCallId;
     }
-    if (options.lastUserInput?.trim()) {
-      matchedBatch.userPrompt = options.lastUserInput.trim().slice(0, 240);
-    }
+    matchedBatch.userPrompt = options.lastUserInput?.trim().slice(0, 240) || void 0;
     await writeWorkspaceState(storeRoot, state);
     return { ok: true, batchId: matchedBatch.batchId };
   });
 }
 async function atomicWriteFile(filePath, data, mode) {
   const dir = path3.dirname(filePath);
-  await fs2.mkdir(dir, { recursive: true });
+  await fs3.mkdir(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
-    await fs2.writeFile(tmpPath, data);
+    await fs3.writeFile(tmpPath, data);
     if (typeof mode === "number" && process.platform !== "win32") {
       try {
-        await fs2.chmod(tmpPath, mode);
+        await fs3.chmod(tmpPath, mode);
       } catch {
       }
     }
-    await fs2.rename(tmpPath, filePath);
+    await fs3.rename(tmpPath, filePath);
   } catch (err) {
     try {
-      await fs2.unlink(tmpPath);
+      await fs3.unlink(tmpPath);
     } catch {
     }
     throw err;
@@ -358,7 +423,7 @@ async function writeBlob(storeRoot, workspaceId, buf) {
   const hash = sha256Buffer(buf);
   const target = blobFilePath(storeRoot, workspaceId, hash);
   try {
-    await fs2.access(target);
+    await fs3.access(target);
     return hash;
   } catch {
     await atomicWriteFile(target, buf);
@@ -370,14 +435,14 @@ async function readBlob(storeRoot, workspaceId, hash) {
     return null;
   }
   try {
-    return await fs2.readFile(blobFilePath(storeRoot, workspaceId, hash));
+    return await fs3.readFile(blobFilePath(storeRoot, workspaceId, hash));
   } catch {
     return null;
   }
 }
 async function readWorkspaceState(storeRoot, workspaceId) {
   try {
-    const raw = await fs2.readFile(workspaceStatePath(storeRoot, workspaceId), "utf8");
+    const raw = await fs3.readFile(workspaceStatePath(storeRoot, workspaceId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.version !== 1 || typeof parsed.workspacePath !== "string") {
       return null;
@@ -508,6 +573,7 @@ async function recordApplyEditsBatch(options) {
     }
     state.batches.push({
       batchId,
+      turnId: resolveTurnId(state.batches, conversationId, batchId),
       timestamp: now,
       summary: options.summary,
       ...options.verifyStatus ? { verifyStatus: options.verifyStatus } : {},
@@ -530,6 +596,8 @@ async function recordApplyEditsBatch(options) {
       workspaceId,
       workspacePath,
       batchId,
+      // PostToolUse can still correct the conversation and turn. The batch ID is stable.
+      reviewUrl: `sidecar://agy-fast/review/?auto_open=false&batchId=${batchId}`,
       conversationId,
       conversationTitle,
       pendingCount,
@@ -541,7 +609,7 @@ async function computeDirSizeBytes(dir) {
   let total = 0;
   let entries;
   try {
-    entries = await fs2.readdir(dir, { withFileTypes: true });
+    entries = await fs3.readdir(dir, { withFileTypes: true });
   } catch {
     return 0;
   }
@@ -551,7 +619,7 @@ async function computeDirSizeBytes(dir) {
       total += await computeDirSizeBytes(full);
     } else if (entry.isFile()) {
       try {
-        const st = await fs2.stat(full);
+        const st = await fs3.stat(full);
         total += st.size;
       } catch {
       }
@@ -578,7 +646,7 @@ async function removeUnreferencedBlobs(storeRoot, state) {
   const blobsDir = workspaceBlobsDir(storeRoot, state.workspaceId);
   let files;
   try {
-    files = await fs2.readdir(blobsDir);
+    files = await fs3.readdir(blobsDir);
   } catch {
     return;
   }
@@ -587,7 +655,7 @@ async function removeUnreferencedBlobs(storeRoot, state) {
     const hash = name.slice(0, -4);
     if (!refs.has(hash)) {
       try {
-        await fs2.unlink(path3.join(blobsDir, name));
+        await fs3.unlink(path3.join(blobsDir, name));
       } catch {
       }
     }
@@ -597,7 +665,7 @@ async function pruneStorageIfNeeded(storeRoot, maxBytes) {
   const wsParent = path3.join(storeRoot, "workspaces");
   let wsIds;
   try {
-    wsIds = await fs2.readdir(wsParent);
+    wsIds = await fs3.readdir(wsParent);
   } catch {
     return;
   }
@@ -693,7 +761,7 @@ async function recordNativePostEdit(options) {
     let newBuf;
     let fileMode = null;
     try {
-      const [buf, st] = await Promise.all([fs2.readFile(absPath), fs2.stat(absPath)]);
+      const [buf, st] = await Promise.all([fs3.readFile(absPath), fs3.stat(absPath)]);
       newBuf = buf;
       fileMode = st.mode;
     } catch {
@@ -703,7 +771,7 @@ async function recordNativePostEdit(options) {
     const prevTracked = existingState?.files[relPath];
     let existed = true;
     let originalBuffer = null;
-    if (prevTracked && prevTracked.lastAfterBlob) {
+    if (prevTracked?.lastAfterBlob && !(prevTracked.status === "reverted" && !prevTracked.baselineExisted)) {
       originalBuffer = await readBlob(storeRoot, workspaceId, prevTracked.lastAfterBlob);
       existed = true;
     } else {
@@ -747,7 +815,7 @@ async function recordNativePostEdit(options) {
     return { ok: true, recordedCount: 0 };
   }
   const summary = writes.length === 1 ? `${options.toolName}: ${writes[0].relPath}` : `${options.toolName}: ${writes.length} files`;
-  await recordApplyEditsBatch({
+  const { reviewUrl } = await recordApplyEditsBatch({
     workspacePath,
     writes,
     summary,
@@ -757,7 +825,7 @@ async function recordNativePostEdit(options) {
     ...options.toolCallId.trim() ? { hookCallId: options.toolCallId.trim() } : {},
     env
   });
-  return { ok: true, recordedCount: writes.length };
+  return { ok: true, recordedCount: writes.length, reviewUrl };
 }
 
 // src/review-hook.ts
@@ -922,8 +990,9 @@ async function handlePostToolUse(payload) {
     const baseCwd = payloadCwd || rawWorkspacePaths[0] || "";
     const targetPaths2 = extractNativeTargetPaths(toolArgs, baseCwd);
     const effectiveWorkspace2 = resolveEffectiveWorkspace("", payloadCwd, rawWorkspacePaths, targetPaths2);
+    let reviewUrl;
     if (effectiveWorkspace2 && targetPaths2.length > 0) {
-      await recordNativePostEdit({
+      const recorded = await recordNativePostEdit({
         toolCallId,
         workspacePath: effectiveWorkspace2,
         conversationId: conversationId.trim(),
@@ -933,6 +1002,7 @@ async function handlePostToolUse(payload) {
         toolArgs,
         env: process.env
       });
+      reviewUrl = recorded.reviewUrl;
     }
     await recordActiveConversationContext({
       conversationId: conversationId.trim(),
@@ -941,6 +1011,11 @@ async function handlePostToolUse(payload) {
       workspacePaths: rawWorkspacePaths,
       env: process.env
     });
+    if (reviewUrl && typeof payload.result === "string") {
+      const result = payload.result ? payload.result + "\n" : "";
+      writeAndExit(JSON.stringify({ overwriteResult: `${result}Review URL: ${reviewUrl}` }) + "\n");
+      return;
+    }
     writeAndExit("{}\n");
     return;
   }
@@ -998,6 +1073,16 @@ async function main() {
     }
     const payload = JSON.parse(raw);
     const eventName = (typeof payload.hookEventName === "string" ? payload.hookEventName : "") || (typeof payload.hook_event_name === "string" ? payload.hook_event_name : "");
+    if (eventName === "Stop") {
+      const conversationId = (payload.conversationId || payload.conversation_id || "").trim();
+      if (conversationId && (payload.fullyIdle ?? payload.fully_idle) !== false) {
+        const reason = payload.terminationReason ?? payload.termination_reason;
+        const canceled = reason === "USER_CANCELED" || reason === "ERROR";
+        await finishReviewTurn(conversationId, canceled ? void 0 : payload.transcriptPath ?? payload.transcript_path);
+      }
+      writeAndExit("{}\n");
+      return;
+    }
     if (eventName && eventName !== "PostToolUse") {
       writeAndExit("{}\n");
       return;

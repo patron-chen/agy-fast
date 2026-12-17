@@ -22,7 +22,7 @@ const entrypoints = [
   {
     in: path.join(rootDir, "src", "review-hook.ts"),
     out: path.join(distDir, "review-hook.mjs"),
-    banner: "// agy-fast PostToolUse Review Conversation Hook (bundled zero-dependency ESM)\n",
+    banner: "// agy-fast PostToolUse + Stop Review Hook (bundled zero-dependency ESM)\n",
   },
   {
     in: path.join(rootDir, "src", "benchmark.ts"),

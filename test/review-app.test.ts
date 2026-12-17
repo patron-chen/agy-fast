@@ -25,7 +25,10 @@ import {
   acceptTrackedFiles,
   bindLatestBatchToConversation,
   buildUnifiedDiffHunks,
+  computeWorkspaceId,
+  consumeUnreportedConversationSummary,
   deleteReviewComment,
+  findReviewContext,
   getFileDiff,
   getWorkspaceStateView,
   listTrackedWorkspaces,
@@ -441,6 +444,13 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(convB.fileCount, 1);
       assert.match(convB.title, /切换 TAG 到 prod/);
 
+      // The URL was emitted before PostToolUse corrected the session assignment.
+      const link = new URL(String(r3.structuredContent?.reviewUrl));
+      const linked = await findReviewContext(convA.conversationId, link.searchParams.get("batchId")!, convEnv);
+      assert.equal(linked?.workspaceId, workspaceId);
+      assert.equal(linked?.conversationId, convB.conversationId);
+      assert.equal(linked?.turnId, convB.turns[0]!.turnId);
+
       // Conversation A merged diff for service.ts must show V: 1 -> 3 (merged 2 batches), NOT TAG change from Conv B!
       const convADiff = await getFileDiff({
         workspaceId,
@@ -610,7 +620,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.ok(untrackedDiff.hunks[0]!.lines.some((l) => l.type === "del" && l.content.includes("FLAG = false")));
       assert.ok(untrackedDiff.hunks[0]!.lines.some((l) => l.type === "add" && l.content.includes("FLAG = true")));
 
-      // Verify non-PostToolUse events are ignored safely with {}
+      // Intermediate model invocations are ignored safely.
       const ignored = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
           hookEventName: "PostInvocation",
@@ -628,6 +638,186 @@ describe("agy-fast Review MCP App & Store", () =>
       await fs.rm(mixWs, { recursive: true, force: true });
       await fs.rm(mixStore, { recursive: true, force: true });
     }
+  });
+
+  it("splits only completed turns and keeps the previous turn intact on file and hunk revert", async () =>
+  {
+    const cwd = path.join(tmpWorkspace, "turns");
+    await fs.mkdir(cwd);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "turns") };
+    const conversationId = "same-session";
+    const workspaceId = computeWorkspaceId(cwd);
+    const transcriptPath = path.join(cwd, "transcript.jsonl");
+    const handlers = JSON.parse(await fs.readFile("hooks.json", "utf8"))["agy-fast-review-bind"];
+    const post = handlers.PostToolUse[0].hooks[0].command;
+    const finish = handlers.Stop[0].command;
+    assert.match(finish, /^node -e ".*review-hook\.mjs.*"$/);
+    const hook = (event: Record<string, unknown>) =>
+    {
+      const command = event.hookEventName === "Stop" ? finish : post;
+      const result = spawnSync(process.execPath, ["-e", command.slice('node -e "'.length, -1)], {
+        input: JSON.stringify({ cwd, conversationId, transcriptPath, ...event }),
+        encoding: "utf8",
+        env: { ...env, PLUGIN_ROOT: process.cwd() },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      if (!event.result) assert.equal(result.stdout.trim(), "{}");
+      return JSON.parse(result.stdout) as { overwriteResult?: string };
+    };
+    const stop = async (content: string) =>
+    {
+      await fs.writeFile(transcriptPath, JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content }));
+      hook({ hookEventName: "Stop", fullyIdle: true, terminationReason: "NO_TOOL_CALL" });
+    };
+    const prompt = "再改一次";
+    await recordActiveConversationContext({ cwd, conversationId, lastUserInput: prompt, env });
+    const first = await runApplyEdits({
+      cwd, edits: [
+        { path: "shared.ts", create: "version = 1\n" },
+        { path: "only-first.ts", create: "first\n" },
+        { path: "other.ts", create: "other = 1\n" },
+      ],
+    }, { env });
+    assert.equal(first.isError, false);
+    hook({
+      hookEventName: "PostToolUse", lastUserInput: prompt,
+      toolCall: { id: "first", name: "mcp_agy-fast_fast_apply_edits", args: { cwd, edits: [{ path: "shared.ts" }] } },
+    });
+    hook({ hookEventName: "PostInvocation" });
+    hook({ hookEventName: "Stop", fullyIdle: false });
+    await fs.writeFile(transcriptPath, JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "ask_question" }] }));
+    hook({ hookEventName: "Stop", fullyIdle: true });
+    await stop("版本要改到 2 吗？");
+
+    const shared = path.join(cwd, "shared.ts");
+    await fs.writeFile(shared, "version = 2\n");
+    const native = hook({
+      hookEventName: "PostToolUse", lastUserInput: "对，继续",
+      result: "edited shared.ts",
+      toolCall: { id: "answer", name: "edit_file", args: { Path: shared } },
+    });
+    await stop("已改完。");
+    await stop("已改完。");
+
+    // Repeated prompt, same files, new turn. The original creation is outside its baseline.
+    const second = await runApplyEdits({
+      cwd, edits: [
+        { path: "shared.ts", hunks: [{ target: "version = 2", replacement: "version = 3" }] },
+        { path: "other.ts", hunks: [{ target: "other = 1", replacement: "other = 2" }] },
+      ],
+    }, { env });
+    assert.equal(second.isError, false);
+    hook({
+      hookEventName: "PostToolUse", lastUserInput: prompt,
+      toolCall: { id: "next", name: "mcp_agy-fast_fast_apply_edits", args: { cwd, edits: [{ path: "shared.ts" }] } },
+    });
+    await fs.writeFile(path.join(cwd, "only-first.ts"), "outside the plugin\n");
+    const view = await getWorkspaceStateView(workspaceId, env);
+    assert.equal(view?.conversations.length, 1);
+    const turns = view!.conversations[0]!.turns;
+    assert.deepEqual(turns.map((t) => [t.title, t.batchCount, t.fileCount]), [[prompt, 1, 2], [prompt, 2, 3]]);
+    assert.equal(turns[0]!.turnId, second.structuredContent?.batchId);
+    assert.equal(turns[1]!.turnId, first.structuredContent?.batchId);
+    assert.equal(turns[1]!.files.find((f) => f.relPath === "shared.ts")?.source, "mixed");
+    const nativeBatchId = turns[1]!.batchIds[1]!;
+    assert.equal(native.overwriteResult,
+      `edited shared.ts\nReview URL: sidecar://agy-fast/review/?auto_open=false&batchId=${nativeBatchId}`);
+    // The last batch of the reply must open the entire first turn, including pre-question edits.
+    const linked = await findReviewContext("", nativeBatchId, env);
+    assert.equal(linked?.workspaceId, workspaceId);
+    assert.equal(linked?.conversationId, conversationId);
+    assert.equal(linked?.turnId, turns[1]!.turnId);
+    assert.equal(await findReviewContext(conversationId, "missing-batch", env), null);
+    assert.equal((await findReviewContext(conversationId, "", env))?.workspaceId, workspaceId);
+    const summary = await consumeUnreportedConversationSummary({ cwd, conversationId, env });
+    assert.equal(summary?.newBatchCount, 1);
+    assert.deepEqual(summary?.files.map((f) => f.relPath).sort(), ["other.ts", "shared.ts"]);
+    const args = { workspaceId, relPath: "shared.ts", conversationId, mode: "conversation" as const, env };
+    const old = { ...args, turnId: turns[1]!.turnId };
+    const current = { ...args, turnId: turns[0]!.turnId };
+    const oldDiff = await getFileDiff(old);
+    const server = createAgyFastServer({ env });
+    const response = await server.handleMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: {
+        name: "review_get_diff",
+        arguments: { workspaceId, relPath: old.relPath, mode: old.mode, conversationId, turnId: old.turnId },
+      },
+    });
+    const payload = response?.result as { structuredContent: { diff: unknown } };
+    assert.deepEqual(payload.structuredContent.diff, oldDiff);
+    assert.deepEqual(oldDiff?.hunks[0]?.lines.map((l) => l.content), ["version = 2"]);
+    assert.equal(oldDiff?.isLiveLatest, false);
+    const oldOnly = await getFileDiff({ ...old, relPath: "only-first.ts" });
+    assert.deepEqual(oldOnly?.hunks[0]?.lines.map((l) => l.content), ["first"]);
+    assert.ok(turns[1]!.files.every((f) => !f.isLiveLatest));
+    assert.equal((await revertTrackedFile({ ...old, force: true })).ok, false);
+    assert.equal((await revertTrackedHunk({ ...old, hunkIndex: 0 })).ok, false);
+    assert.equal((await setFileReviewed({ ...old, reviewed: true })).ok, false);
+    assert.equal((await acceptTrackedFiles(old)).acceptedCount, 0);
+    assert.equal(await getFileDiff({ ...current, relPath: "only-first.ts" }), null);
+    const diff = await getFileDiff(current);
+    assert.equal(diff?.created, false);
+    assert.deepEqual(diff?.hunks[0]?.lines.map((l) => l.content), ["version = 2", "version = 3"]);
+    assert.equal((await revertTrackedFile(current)).ok, true);
+    assert.equal(await fs.readFile(shared, "utf8"), "version = 2\n");
+    assert.equal((await getFileDiff(current))?.status, "reverted");
+    assert.equal((await revertTrackedHunk({ ...current, relPath: "other.ts", hunkIndex: 0 })).ok, true);
+    assert.equal(await fs.readFile(path.join(cwd, "other.ts"), "utf8"), "other = 1\n");
+    const cumulative = await getFileDiff({ workspaceId, relPath: "shared.ts", env });
+    assert.equal(cumulative?.status, "pending");
+    assert.equal(cumulative?.externallyModified, false);
+    assert.equal(cumulative?.addedLines, 1);
+  });
+
+  it("reconstructs legacy turns from completed responses without changing stored batches", async () =>
+  {
+    const cwd = path.join(tmpWorkspace, "legacy");
+    const home = path.join(tmpStoreDir, "legacy");
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: home, GEMINI_HOME: home };
+    const conversationId = "legacy-session";
+    const workspaceId = computeWorkspaceId(cwd);
+    await fs.mkdir(cwd);
+    const logs = path.join(home, "antigravity", "brain", conversationId, ".system_generated", "logs");
+    await fs.mkdir(logs, { recursive: true });
+    const entries = [
+      { type: "USER_INPUT", content: "<USER_REQUEST>first</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "ask_question" }] },
+      { type: "USER_INPUT", content: "yes" },
+      { type: "PLANNER_RESPONSE", content: "more details?" },
+      { type: "USER_INPUT", content: "these details" },
+      { type: "PLANNER_RESPONSE", content: "finished" },
+      { type: "USER_INPUT", content: "<USER_REQUEST>second</USER_REQUEST>" },
+    ];
+    await fs.writeFile(path.join(logs, "transcript.jsonl"), entries.map((e, i) => JSON.stringify({
+      ...e, status: "DONE", created_at: new Date(i * 1000).toISOString(),
+    })).join("\n"));
+    await recordActiveConversationContext({ conversationId, cwd, env });
+    for (const n of [1, 2, 3, 4])
+    {
+      const res = await runApplyEdits({ cwd, edits: [{ path: "sample", create: String(n), overwrite: true }] }, { env });
+      assert.equal(res.isError, false);
+    }
+    const statePath = path.join(home, "workspaces", workspaceId, "state.json");
+    const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+    for (const [i, b] of state.batches.entries())
+    {
+      delete b.turnId;
+      b.timestamp = i * 2000 + 500;
+      b.userPrompt = "stale";
+    }
+    const legacy = JSON.stringify(state);
+    await fs.writeFile(statePath, legacy);
+    const view = await getWorkspaceStateView(workspaceId, env);
+    const turns = view!.conversations[0]!.turns;
+    assert.deepEqual(turns.map((t) => [t.title, t.batchCount]), [["second", 1], ["first", 3]]);
+    const diff = await getFileDiff({
+      workspaceId, relPath: "sample", mode: "conversation", conversationId, turnId: turns[1]!.turnId, env,
+    });
+    assert.deepEqual(diff?.hunks[0]?.lines.map((l) => l.content), ["3"]);
+    const noLog = await getWorkspaceStateView(workspaceId, { ...env, GEMINI_HOME: cwd });
+    assert.equal(noLog?.conversations[0]?.turns.length, 1);
+    assert.equal(await fs.readFile(statePath, "utf8"), legacy);
   });
 
   it("computes resizable split pane bounds, snap-collapse/expand, and resilient localStorage prefs", async () =>

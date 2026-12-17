@@ -2329,6 +2329,7 @@ async function recordCommittedReviewBatch(
       workspaceId: rec.workspaceId,
       workspacePath: rec.workspacePath,
       batchId: rec.batchId,
+      reviewUrl: rec.reviewUrl,
       conversationId: rec.conversationId,
       conversationTitle: rec.conversationTitle,
       pendingCount: rec.pendingCount,
@@ -2907,6 +2908,9 @@ export async function runApplyEdits(
   const reviewLine = review?.totals
     ? `\nReview: ${review.byPath.size} file${review.byPath.size === 1 ? "" : "s"} changed +${review.totals.addedLines} -${review.totals.deletedLines}`
     : "";
+  // Include the link in the header before budgeting diffs and verification output.
+  const reviewHeader = (payload?: Record<string, unknown>) =>
+    reviewLine + (payload?.reviewUrl ? `\nReview URL: ${payload.reviewUrl}` : "");
   const summaryLines = plans.map((p) => {
     if (p.isNoOp) {
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
@@ -2944,7 +2948,7 @@ export async function runApplyEdits(
       : `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${failedFileCount} file(s) failed — do NOT re-send applied files):`;
     return {
       text: formatBestEffortPartialResult({
-        partialHeader: partialHeader + reviewLine,
+        partialHeader: partialHeader + reviewHeader(reviewPayload),
         errors,
         summaryLines,
         noOpCount,
@@ -2962,7 +2966,8 @@ export async function runApplyEdits(
     : noOpCount > 0
       ? `Applied edits to ${writtenCount} file(s) (${noOpCount} unchanged):`
       : `Applied edits to ${plans.length} file(s):`;
-  const appliedFull = `${header}${reviewLine}\n${summaryLines.join("\n")}`;
+  const appliedSummary = (payload?: Record<string, unknown>) =>
+    `${header}${reviewHeader(payload)}\n${summaryLines.join("\n")}`;
 
   // Phase 3: optional inline verify
   if (!input.dryRun && validatedVerify) {
@@ -3010,13 +3015,15 @@ export async function runApplyEdits(
       ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${watchHint}` }
       : rawPreparedVerify;
 
+    const reviewPayload = await recordReview(status);
+    const appliedFull = appliedSummary(reviewPayload);
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.
     const verifyScopedHeader = (
       status === "PASS"
         ? header
         : `${header} [VERIFY ${status} — fix before proceeding]`
-    ) + reviewLine;
+    ) + reviewHeader(reviewPayload);
     const verifyAppliedFull = `${verifyScopedHeader}\n${summaryLines.join("\n")}`;
     const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
     const reservedForApplied =
@@ -3183,8 +3190,6 @@ export async function runApplyEdits(
       }
     }
 
-    const reviewPayload = await recordReview(status);
-
     return {
       text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
@@ -3193,6 +3198,7 @@ export async function runApplyEdits(
   }
 
   const reviewPayload = await recordReview();
+  const appliedFull = appliedSummary(reviewPayload);
 
   if (includeDiff) {
     const diffBlocks = plans

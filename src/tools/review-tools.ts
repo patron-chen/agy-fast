@@ -9,6 +9,7 @@ import {
   getFileDiff,
   getWorkspaceStateView,
   listTrackedWorkspaces,
+  reviewScopeFromArgs,
   revertTrackedFile,
   revertTrackedHunk,
   setFileReviewed,
@@ -30,6 +31,11 @@ const OPEN_REVIEW_UI_META: Record<string, unknown> = {
 
 const APP_ONLY_META: Record<string, unknown> = {
   ui: { visibility: ["app"] },
+};
+
+const REVIEW_SCOPE = {
+  conversationId: { type: "string" },
+  turnId: { type: "string" },
 };
 
 function jsonAppResult(data: Record<string, unknown>, isError = false): McpToolResult
@@ -197,7 +203,7 @@ export function registerReviewApp(
   server.registerTool(
     {
       name: "review_get_diff",
-      description: "Compute conversation, cumulative, or batch diff hunks for a tracked file.",
+      description: "Compute turn, conversation, cumulative, or batch diff hunks for a tracked file.",
       inputSchema: {
         type: "object",
         properties: {
@@ -205,7 +211,7 @@ export function registerReviewApp(
           relPath: { type: "string" },
           mode: { type: "string", enum: ["conversation", "cumulative", "batch"] },
           batchId: { type: "string" },
-          conversationId: { type: "string" },
+          ...REVIEW_SCOPE,
           contextLines: { type: "integer" },
         },
         required: ["workspaceId", "relPath"],
@@ -227,15 +233,13 @@ export function registerReviewApp(
             ? "conversation"
             : "cumulative";
       const batchId = typeof args.batchId === "string" ? args.batchId : undefined;
-      const conversationId =
-        typeof args.conversationId === "string" ? args.conversationId : undefined;
       const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
       const diff = await getFileDiff({
         workspaceId,
         relPath,
         mode,
         ...(batchId ? { batchId } : {}),
-        ...(conversationId ? { conversationId } : {}),
+        ...reviewScopeFromArgs(args),
         contextLines,
         env,
       });
@@ -253,6 +257,7 @@ export function registerReviewApp(
           workspaceId: { type: "string" },
           relPath: { type: "string" },
           force: { type: "boolean" },
+          ...REVIEW_SCOPE,
         },
         required: ["workspaceId", "relPath"],
       },
@@ -263,7 +268,7 @@ export function registerReviewApp(
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
       const relPath = typeof args.relPath === "string" ? args.relPath : "";
       const force = Boolean(args.force);
-      const res = await revertTrackedFile({ workspaceId, relPath, force, env });
+      const res = await revertTrackedFile({ workspaceId, relPath, force, ...reviewScopeFromArgs(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );
@@ -279,7 +284,7 @@ export function registerReviewApp(
           relPath: { type: "string" },
           hunkIndex: { type: "integer" },
           expectedHeader: { type: "string" },
-          conversationId: { type: "string" },
+          ...REVIEW_SCOPE,
           contextLines: { type: "integer" },
         },
         required: ["workspaceId", "relPath", "hunkIndex"],
@@ -293,15 +298,13 @@ export function registerReviewApp(
       const hunkIndex = typeof args.hunkIndex === "number" ? Math.trunc(args.hunkIndex) : -1;
       const expectedHeader =
         typeof args.expectedHeader === "string" ? args.expectedHeader : undefined;
-      const conversationId =
-        typeof args.conversationId === "string" ? args.conversationId : undefined;
       const contextLines = typeof args.contextLines === "number" ? args.contextLines : 3;
       const res = await revertTrackedHunk({
         workspaceId,
         relPath,
         hunkIndex,
         ...(expectedHeader ? { expectedHeader } : {}),
-        ...(conversationId ? { conversationId } : {}),
+        ...reviewScopeFromArgs(args),
         contextLines,
         env,
       });
@@ -319,6 +322,7 @@ export function registerReviewApp(
           workspaceId: { type: "string" },
           relPath: { type: "string" },
           reviewed: { type: "boolean" },
+          ...REVIEW_SCOPE,
         },
         required: ["workspaceId", "relPath", "reviewed"],
       },
@@ -329,7 +333,7 @@ export function registerReviewApp(
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
       const relPath = typeof args.relPath === "string" ? args.relPath : "";
       const reviewed = Boolean(args.reviewed);
-      const res = await setFileReviewed({ workspaceId, relPath, reviewed, env });
+      const res = await setFileReviewed({ workspaceId, relPath, reviewed, ...reviewScopeFromArgs(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );
@@ -343,6 +347,7 @@ export function registerReviewApp(
         properties: {
           workspaceId: { type: "string" },
           relPaths: { type: "array", items: { type: "string" } },
+          ...REVIEW_SCOPE,
         },
         required: ["workspaceId"],
       },
@@ -354,7 +359,7 @@ export function registerReviewApp(
       const relPaths = Array.isArray(args.relPaths)
         ? args.relPaths.filter((p): p is string => typeof p === "string")
         : undefined;
-      const res = await acceptTrackedFiles({ workspaceId, ...(relPaths ? { relPaths } : {}), env });
+      const res = await acceptTrackedFiles({ workspaceId, relPaths, ...reviewScopeFromArgs(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );

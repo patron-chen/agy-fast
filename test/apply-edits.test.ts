@@ -88,6 +88,7 @@ describe("apply_edits", () => {
     });
     assert.equal(next.isError, false);
     assert.match(next.text, /Review: 1 file changed \+7 -5/);
+    assert.ok(next.text.includes(`Review URL: sidecar://agy-fast/review/?auto_open=false&batchId=${next.structuredContent?.batchId}`));
     assert.match(next.text, /ui\/Settings\.xaml: updated \(1 match\), lines \+2, diff \+7 -5/);
     assert.deepEqual(next.structuredContent?.diffTotals, { addedLines: 7, deletedLines: 5 });
     const files = next.structuredContent?.changedFiles as Array<Record<string, unknown>>;
@@ -107,7 +108,7 @@ describe("apply_edits", () => {
     ];
     const preview = await runApplyEdits({ cwd: tmpDir, edits, dryRun: true });
     assert.equal(preview.isError, false);
-    assert.doesNotMatch(preview.text, /, diff |Review:/);
+    assert.doesNotMatch(preview.text, /, diff |Review:|Review URL:/);
     assert.equal(preview.structuredContent, undefined);
 
     const edited = await runApplyEdits({ cwd: tmpDir, edits });
@@ -153,7 +154,7 @@ describe("apply_edits", () => {
     }, { env: { AGY_FAST_REVIEW_APP: "0" } });
     assert.equal(disabled.isError, false);
     assert.match(disabled.text, /created, lines \+1/);
-    assert.doesNotMatch(disabled.text, /, diff |Review:/);
+    assert.doesNotMatch(disabled.text, /, diff |Review:|Review URL:/);
     assert.equal(disabled.structuredContent, undefined);
   });
 
@@ -650,6 +651,7 @@ describe("apply_edits", () => {
     assert.match(partial.text, /retry all intended edits for these failed files/);
     assert.match(partial.text, /be-ok\.java: updated \(1 match\), lines \+0, diff \+1 -1/);
     assert.match(partial.text, /Review: 1 file changed \+1 -1/);
+    assert.ok(partial.text.includes(`Review URL: sidecar://agy-fast/review/?auto_open=false&batchId=${partial.structuredContent?.batchId}`));
     assert.deepEqual(partial.structuredContent?.diffTotals, { addedLines: 1, deletedLines: 1 });
     assert.equal(partial.text.match(/, diff /g)?.length, 1);
     assert.match(partial.text, /Closest match near line 3/);
@@ -2133,7 +2135,7 @@ describe("apply_edits", () => {
     });
     assert.equal(singleRes.isError, false);
     assert.match(singleRes.text, /Applied edits to 0 file\(s\) \(1 unchanged\):/);
-    assert.doesNotMatch(singleRes.text, /, diff |Review:/);
+    assert.doesNotMatch(singleRes.text, /, diff |Review:|Review URL:/);
     assert.equal(singleRes.structuredContent, undefined);
     assert.match(
       singleRes.text,

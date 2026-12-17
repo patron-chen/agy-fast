@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isLikelyBinary, toPosixPath } from "./fs-utils.js";
+import { groupLegacyBatches, readTurnTimeline } from "./review-turns.js";
 import { canonicalizeDirSync } from "./session-workspace.js";
 
 const DEFAULT_MAX_STORE_MB = 100;
@@ -36,6 +37,7 @@ export interface BatchFileEntry
   beforeExisted: boolean;
   beforeBlob: string | null;
   afterBlob: string;
+  turnReverted?: boolean;
   hunkCount: number;
   lineDelta: number;
 }
@@ -52,6 +54,8 @@ export interface BatchRecord
   source?: EditSource;
   conversationId?: string;
   conversationTitle?: string;
+  turnId?: string;
+  turnEnded?: boolean;
   userPrompt?: string;
   conversationBound?: boolean;
   hookCallId?: string;
@@ -140,6 +144,7 @@ export interface FileDiffResult
   mode: "conversation" | "cumulative" | "batch";
   batchId?: string;
   conversationId?: string;
+  turnId?: string;
   isLiveLatest?: boolean;
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
@@ -204,9 +209,8 @@ export interface ConversationFileSummary
   commentCount: number;
 }
 
-export interface ConversationSummary
+interface ReviewSummary
 {
-  conversationId: string;
   title: string;
   startedAt: number;
   updatedAt: number;
@@ -216,6 +220,17 @@ export interface ConversationSummary
   pendingCount: number;
   reviewedCount: number;
   files: ConversationFileSummary[];
+}
+
+export interface TurnSummary extends ReviewSummary
+{
+  turnId: string;
+}
+
+export interface ConversationSummary extends ReviewSummary
+{
+  conversationId: string;
+  turns: TurnSummary[];
 }
 
 export interface WorkspaceStateView
@@ -233,6 +248,7 @@ export interface WorkspaceStateView
     source?: EditSource;
     conversationId?: string;
     conversationTitle?: string;
+    turnId?: string;
     fileCount: number;
     files: Array<{
       relPath: string;
@@ -511,6 +527,54 @@ async function resolveActiveConversation(
   };
 }
 
+// The first batch identifies the turn even when prompts repeat or the host
+// changes lastUserInput while answering a question.
+function resolveTurnId(batches: BatchRecord[], conversationId: string, batchId: string): string
+{
+  for (let i = batches.length - 1; i >= 0; i--)
+  {
+    const prev = batches[i]!;
+    if ((prev.conversationId || "default") !== conversationId) continue;
+    if (prev.turnId && !prev.turnEnded) return prev.turnId;
+    break;
+  }
+  return batchId;
+}
+
+export async function finishReviewTurn(
+  conversationId: string,
+  transcriptPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void>
+{
+  const storeRoot = resolveReviewStoreRoot(env);
+  // A single turn may have edited several workspace roots, including explicit
+  // apply_edits cwd values that aren't the host's default working directory.
+  const ids = await fs.readdir(path.join(storeRoot, "workspaces")).catch(() => []);
+  let timeline: Awaited<ReturnType<typeof readTurnTimeline>> | undefined;
+  for (const id of ids)
+  {
+    await withWorkspaceLock(id, async () =>
+    {
+      const state = await readWorkspaceState(storeRoot, id);
+      if (!state) return;
+      const batches = state.batches.filter((b) => b.conversationId === conversationId);
+      const last = batches.at(-1);
+      if (!last?.turnId || last.turnEnded) return;
+      timeline ??= await readTurnTimeline(transcriptPath);
+      if (timeline.waiting) return;
+      const turn = batches.filter((b) => b.turnId === last.turnId);
+      // The first hook can still carry the prior turn's lastUserInput.
+      const first = turn[0]!;
+      const request = timeline.starts.filter((s) => s.timestamp <= first.timestamp).at(-1);
+      if (request?.prompt) first.userPrompt = request.prompt;
+      // Clearing a resolved file can remove the last batch but leave earlier ones.
+      for (const batch of turn) batch.turnEnded = true;
+      await writeWorkspaceState(storeRoot, state);
+    });
+  }
+}
+
 /**
  * Authoritatively binds the most recent matching batch in a workspace to the
  * conversationId reported by Antigravity's PostToolUse hook.
@@ -601,6 +665,8 @@ export async function bindLatestBatchToConversation(options: {
       existingConvBatch?.conversationTitle ??
       formatConversationTitle(conversationId, options.lastUserInput, matchedBatch.summary);
 
+    const previous = state.batches.slice(0, state.batches.indexOf(matchedBatch));
+    matchedBatch.turnId = resolveTurnId(previous, conversationId, matchedBatch.batchId);
     matchedBatch.conversationId = conversationId;
     matchedBatch.conversationTitle = title;
     matchedBatch.conversationBound = true;
@@ -608,10 +674,7 @@ export async function bindLatestBatchToConversation(options: {
     {
       matchedBatch.hookCallId = options.hookCallId;
     }
-    if (options.lastUserInput?.trim())
-    {
-      matchedBatch.userPrompt = options.lastUserInput.trim().slice(0, 240);
-    }
+    matchedBatch.userPrompt = options.lastUserInput?.trim().slice(0, 240) || undefined;
 
     await writeWorkspaceState(storeRoot, state);
     return { ok: true, batchId: matchedBatch.batchId };
@@ -1152,6 +1215,7 @@ export async function recordApplyEditsBatch(options: {
   workspaceId: string;
   workspacePath: string;
   batchId: string;
+  reviewUrl: string;
   conversationId: string;
   conversationTitle: string;
   pendingCount: number;
@@ -1265,6 +1329,7 @@ export async function recordApplyEditsBatch(options: {
 
     state.batches.push({
       batchId,
+      turnId: resolveTurnId(state.batches, conversationId, batchId),
       timestamp: now,
       summary: options.summary,
       ...(options.verifyStatus ? { verifyStatus: options.verifyStatus } : {}),
@@ -1295,6 +1360,8 @@ export async function recordApplyEditsBatch(options: {
       workspaceId,
       workspacePath,
       batchId,
+      // PostToolUse can still correct the conversation and turn. The batch ID is stable.
+      reviewUrl: `sidecar://agy-fast/review/?auto_open=false&batchId=${batchId}`,
       conversationId,
       conversationTitle,
       pendingCount,
@@ -1476,131 +1543,43 @@ export async function getWorkspaceStateView(
     return b.lastTouchedAt - a.lastTouchedAt;
   });
 
-  // Track which conversation last touched each file so we know whether to diff against live disk.
-  const latestConvByFile = new Map<string, string>();
-  for (const b of state.batches)
+  await groupLegacyBatches(state.batches, env);
+  const summarize = async (batches: BatchRecord[], title: string, perTurn: boolean): Promise<ReviewSummary> =>
   {
-    const cid = b.conversationId || "default";
-    for (const f of b.files)
-    {
-      latestConvByFile.set(f.relPath, cid);
-    }
-  }
-
-  // Group batches by conversationId and merge all edits per file within each conversation.
-  interface ConvAccumulator
-  {
-    conversationId: string;
-    title: string;
-    startedAt: number;
-    updatedAt: number;
-    batchIds: string[];
-    fileMap: Map<string, {
-      relPath: string;
-      absPath: string;
-      created: boolean;
-      sources: Set<EditSource>;
-      firstBeforeBlob: string | null;
-      lastAfterBlob: string;
-      editCount: number;
-      lastTouchedAt: number;
-    }>;
-  }
-
-  const convMap = new Map<string, ConvAccumulator>();
-  for (const b of state.batches)
-  {
-    const cid = b.conversationId || "default";
-    const batchSource: EditSource = b.source === "native" ? "native" : "fast";
-    let acc = convMap.get(cid);
-    if (!acc)
-    {
-      acc = {
-        conversationId: cid,
-        title: b.conversationTitle || formatConversationTitle(cid, b.userPrompt, b.summary),
-        startedAt: b.timestamp,
-        updatedAt: b.timestamp,
-        batchIds: [],
-        fileMap: new Map(),
-      };
-      convMap.set(cid, acc);
-    }
-    else
-    {
-      if (acc.title.startsWith("对话 ") && b.conversationTitle && !b.conversationTitle.startsWith("对话 "))
-      {
-        acc.title = b.conversationTitle;
-      }
-      acc.updatedAt = Math.max(acc.updatedAt, b.timestamp);
-    }
-    acc.batchIds.push(b.batchId);
-
-    for (const bf of b.files)
-    {
-      const existingFile = acc.fileMap.get(bf.relPath);
-      if (!existingFile)
-      {
-        acc.fileMap.set(bf.relPath, {
-          relPath: bf.relPath,
-          absPath: bf.absPath,
-          created: bf.created,
-          sources: new Set([batchSource]),
-          firstBeforeBlob: bf.beforeBlob,
-          lastAfterBlob: bf.afterBlob,
-          editCount: 1,
-          lastTouchedAt: b.timestamp,
-        });
-      }
-      else
-      {
-        existingFile.absPath = bf.absPath;
-        existingFile.sources.add(batchSource);
-        existingFile.lastAfterBlob = bf.afterBlob;
-        existingFile.editCount += 1;
-        existingFile.lastTouchedAt = Math.max(existingFile.lastTouchedAt, b.timestamp);
-      }
-    }
-  }
-
-  const conversations: ConversationSummary[] = [];
-  for (const acc of convMap.values())
-  {
+    const ranges = collectFileRanges(state, batches, perTurn);
     const convFiles: ConversationFileSummary[] = [];
-    for (const cf of acc.fileMap.values())
+    for (const { first, last, sources, editCount, lastTouchedAt, isLiveLatest, reverted } of ranges.values())
     {
-      const tracked = fileSummaryMap.get(cf.relPath);
-      const isLiveLatest =
-        latestConvByFile.get(cf.relPath) === acc.conversationId &&
-        tracked?.status === "pending";
-      const oldBuf = await readBlob(storeRoot, workspaceId, cf.firstBeforeBlob);
+      const tracked = fileSummaryMap.get(last.relPath);
+      const oldBuf = await readBlob(storeRoot, workspaceId, first.beforeBlob);
       let newBuf: Buffer | null = null;
       let deletedOnDisk = false;
       if (isLiveLatest)
       {
-        const disk = await readDiskCached(cf.absPath);
+        const disk = await readDiskCached(last.absPath);
         newBuf = disk.buf;
         deletedOnDisk = disk.deletedOnDisk;
       }
       else
       {
-        newBuf = await readBlob(storeRoot, workspaceId, cf.lastAfterBlob);
+        newBuf = await readBlob(storeRoot, workspaceId, last.afterBlob);
       }
       const stats = await computeQuickLineDelta(oldBuf, newBuf);
       convFiles.push({
-        relPath: cf.relPath,
-        absPath: cf.absPath,
-        status: tracked?.status ?? "accepted",
-        reviewed: tracked?.reviewed ?? false,
-        created: cf.created,
-        source: resolveMergedSource(cf.sources),
+        relPath: last.relPath,
+        absPath: last.absPath,
+        status: reverted ? "reverted" : tracked?.status ?? "accepted",
+        reviewed: reverted || (tracked?.reviewed ?? false),
+        created: first.created,
+        source: resolveMergedSource(sources),
         externallyModified: isLiveLatest ? (tracked?.externallyModified ?? false) : false,
         deletedOnDisk,
         isLiveLatest,
         addedLines: stats.addedLines,
         deletedLines: stats.deletedLines,
-        editCount: cf.editCount,
-        lastTouchedAt: cf.lastTouchedAt,
-        commentCount: commentCounts.get(cf.relPath) ?? 0,
+        editCount,
+        lastTouchedAt,
+        commentCount: commentCounts.get(last.relPath) ?? 0,
       });
     }
 
@@ -1618,18 +1597,52 @@ export async function getWorkspaceStateView(
     });
 
     const pendingConvFiles = convFiles.filter((f) => f.status === "pending");
-    conversations.push({
-      conversationId: acc.conversationId,
-      title: acc.title,
-      startedAt: acc.startedAt,
-      updatedAt: acc.updatedAt,
-      batchCount: acc.batchIds.length,
-      batchIds: acc.batchIds,
+    return {
+      title,
+      startedAt: batches[0]!.timestamp,
+      updatedAt: batches[batches.length - 1]!.timestamp,
+      batchCount: batches.length,
+      batchIds: batches.map((b) => b.batchId),
       fileCount: convFiles.length,
       pendingCount: pendingConvFiles.length,
       reviewedCount: pendingConvFiles.filter((f) => f.reviewed).length,
       files: convFiles,
-    });
+    };
+  };
+
+  const groups = new Map<string, { session: BatchRecord[]; turns: Map<string, BatchRecord[]> }>();
+  for (const batch of state.batches)
+  {
+    const cid = batch.conversationId || "default";
+    const tid = batch.turnId!;
+    let group = groups.get(cid);
+    if (!group)
+    {
+      group = { session: [], turns: new Map() };
+      groups.set(cid, group);
+    }
+    group.session.push(batch);
+    const turn = group.turns.get(tid) ?? [];
+    turn.push(batch);
+    group.turns.set(tid, turn);
+  }
+
+  const conversations: ConversationSummary[] = [];
+  for (const [conversationId, { session, turns }] of groups)
+  {
+    const first = session[0]!;
+    const title = session.find((b) => b.conversationTitle && !b.conversationTitle.startsWith("对话 "))?.conversationTitle
+      || first.conversationTitle || formatConversationTitle(conversationId, first.userPrompt, first.summary);
+    const summary = await summarize(session, title, false);
+    const turnViews: TurnSummary[] = [];
+    for (const [turnId, turn] of turns)
+    {
+      const turnTitle = formatConversationTitle(conversationId, turn[0]!.userPrompt, turn[0]!.summary);
+      const view = turns.size === 1 && !turn.some((b) => b.files.some((f) => f.turnReverted))
+        ? summary : await summarize(turn, turnTitle, true);
+      turnViews.push({ ...view, turnId, title: turnTitle });
+    }
+    conversations.push({ ...summary, conversationId, turns: turnViews.reverse() });
   }
   conversations.sort((a, b) => b.updatedAt - a.updatedAt);
 
@@ -1643,6 +1656,7 @@ export async function getWorkspaceStateView(
       source: b.source ?? "fast",
       ...(b.conversationId ? { conversationId: b.conversationId } : {}),
       ...(b.conversationTitle ? { conversationTitle: b.conversationTitle } : {}),
+      turnId: b.turnId,
       fileCount: b.files.length,
       files: b.files.map((f) => ({
         relPath: f.relPath,
@@ -1664,12 +1678,83 @@ export async function getWorkspaceStateView(
   };
 }
 
-export async function getFileDiff(options: {
+interface ReviewScope
+{
+  conversationId?: string;
+  turnId?: string;
+}
+
+export function reviewScopeFromArgs(args: Record<string, unknown>): ReviewScope
+{
+  return {
+    conversationId: typeof args.conversationId === "string" ? args.conversationId : undefined,
+    turnId: typeof args.turnId === "string" ? args.turnId : undefined,
+  };
+}
+
+interface FileRange
+{
+  first: BatchFileEntry;
+  last: BatchFileEntry;
+  sources: Set<EditSource>;
+  editCount: number;
+  lastTouchedAt: number;
+  isLiveLatest: boolean;
+  reverted: boolean;
+}
+
+// The list, diff and revert actions must agree on both endpoints. Only the
+// latest pending write to each file may read or change the live file.
+function collectFileRanges(state: WorkspaceReviewState, batches: BatchRecord[], perTurn: boolean): Map<string, FileRange>
+{
+  const ranges = new Map<string, FileRange>();
+  const last = batches.at(-1);
+  if (!last) return ranges;
+  // Freeze the complete older turn, including paths only changed outside the plugin since then.
+  const historical = perTurn && state.batches
+    .filter((b) => (b.conversationId || "default") === (last.conversationId || "default"))
+    .at(-1)?.batchId !== last.batchId;
+  for (const batch of batches)
+  {
+    for (const file of batch.files)
+    {
+      const prev = ranges.get(file.relPath);
+      const tracked = state.files[file.relPath];
+      const reverted = perTurn && Boolean(file.turnReverted);
+      ranges.set(file.relPath, {
+        first: prev?.first ?? file,
+        last: file,
+        sources: (prev?.sources ?? new Set<EditSource>()).add(batch.source ?? "fast"),
+        editCount: (prev?.editCount ?? 0) + 1,
+        lastTouchedAt: batch.timestamp,
+        isLiveLatest: !historical && !reverted && tracked?.status === "pending" && tracked.batchIds.at(-1) === batch.batchId,
+        reverted,
+      });
+    }
+  }
+  return ranges;
+}
+
+async function conversationFiles(state: WorkspaceReviewState, scope: ReviewScope, env: NodeJS.ProcessEnv)
+{
+  const cid = scope.conversationId || "default";
+  const batches = state.batches.filter((b) => (b.conversationId || "default") === cid);
+  if (!scope.turnId) return collectFileRanges(state, batches, false);
+
+  const recorded = batches.filter((b) => b.turnId === scope.turnId);
+  if (recorded.length) return collectFileRanges(state, recorded, true);
+
+  // Reconstruct on copies so a review action never persists inferred boundaries.
+  const resolved = batches.map((b) => ({ ...b }));
+  await groupLegacyBatches(resolved, env);
+  return collectFileRanges(state, resolved.filter((b) => b.turnId === scope.turnId), true);
+}
+
+export async function getFileDiff(options: ReviewScope & {
   workspaceId: string;
   relPath: string;
   mode?: "conversation" | "cumulative" | "batch";
   batchId?: string;
-  conversationId?: string;
   contextLines?: number;
   env?: NodeJS.ProcessEnv;
 }): Promise<FileDiffResult | null>
@@ -1699,6 +1784,7 @@ export async function getFileDiff(options: {
   let deletedOnDisk = false;
   let externallyModified = false;
   let isLiveLatest = mode === "cumulative";
+  let status = fileState?.status ?? "accepted";
 
   if (mode === "batch")
   {
@@ -1715,33 +1801,15 @@ export async function getFileDiff(options: {
   }
   else if (mode === "conversation")
   {
-    const targetConvId = options.conversationId || "default";
-    const convEntries: BatchFileEntry[] = [];
-    let latestConvForFile: string | null = null;
-    for (const b of state.batches)
-    {
-      const cid = b.conversationId || "default";
-      const entry = b.files.find((f) => f.relPath === relPath);
-      if (entry)
-      {
-        latestConvForFile = cid;
-        if (cid === targetConvId)
-        {
-          convEntries.push(entry);
-        }
-      }
-    }
-    if (convEntries.length === 0)
-    {
-      return null;
-    }
-    const first = convEntries[0]!;
-    const last = convEntries[convEntries.length - 1]!;
+    const range = (await conversationFiles(state, options, env)).get(relPath);
+    if (!range) return null;
+    const { first, last } = range;
+    if (range.reverted) status = "reverted";
     absPath = last.absPath;
     created = first.created;
     oldBuf = await readBlob(storeRoot, options.workspaceId, first.beforeBlob);
 
-    isLiveLatest = latestConvForFile === targetConvId && fileState?.status === "pending";
+    isLiveLatest = range.isLiveLatest;
     if (isLiveLatest && fileState)
     {
       try
@@ -1804,9 +1872,10 @@ export async function getFileDiff(options: {
       mode,
       ...(options.batchId ? { batchId: options.batchId } : {}),
       ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+      ...(options.turnId ? { turnId: options.turnId } : {}),
       isLiveLatest,
-      status: fileState?.status ?? "accepted",
-      reviewed: fileState?.reviewed ?? false,
+      status,
+      reviewed: status === "reverted" || (fileState?.reviewed ?? false),
       created,
       deletedOnDisk,
       externallyModified,
@@ -1838,9 +1907,10 @@ export async function getFileDiff(options: {
     mode,
     ...(options.batchId ? { batchId: options.batchId } : {}),
     ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+    ...(options.turnId ? { turnId: options.turnId } : {}),
     isLiveLatest,
-    status: fileState?.status ?? "accepted",
-    reviewed: fileState?.reviewed ?? false,
+    status,
+    reviewed: status === "reverted" || (fileState?.reviewed ?? false),
     created,
     deletedOnDisk,
     externallyModified,
@@ -1856,7 +1926,7 @@ export async function getFileDiff(options: {
   };
 }
 
-export async function revertTrackedFile(options: {
+export async function revertTrackedFile(options: ReviewScope & {
   workspaceId: string;
   relPath: string;
   force?: boolean;
@@ -1888,6 +1958,15 @@ export async function revertTrackedFile(options: {
       };
     }
 
+    const scoped = options.conversationId || options.turnId;
+    const range = scoped ? (await conversationFiles(state, options, env)).get(relPath) : undefined;
+    if (scoped && !range?.isLiveLatest)
+    {
+      return { ok: false, message: "Historical snapshots are read-only.", relPath };
+    }
+    const existed = range ? range.first.beforeExisted : fileState.baselineExisted;
+    const baseline = range ? range.first.beforeBlob : fileState.baselineBlob;
+
     // Conflict check: warn if file changed on disk since the last apply_edits write.
     let currentBuf: Buffer | null = null;
     try
@@ -1914,7 +1993,7 @@ export async function revertTrackedFile(options: {
       };
     }
 
-    if (!fileState.baselineExisted)
+    if (!existed)
     {
       // Remove the single explicitly tracked file created by apply_edits.
       try
@@ -1936,7 +2015,7 @@ export async function revertTrackedFile(options: {
     }
     else
     {
-      const baseBuf = await readBlob(storeRoot, options.workspaceId, fileState.baselineBlob);
+      const baseBuf = await readBlob(storeRoot, options.workspaceId, baseline);
       if (baseBuf === null)
       {
         return {
@@ -1948,28 +2027,37 @@ export async function revertTrackedFile(options: {
       await atomicWriteFile(fileState.absPath, baseBuf, fileState.baselineMode);
     }
 
-    fileState.status = "reverted";
-    fileState.reviewed = true;
-    state.comments = state.comments.filter((c) => c.relPath !== relPath);
+    if (range && options.turnId) range.last.turnReverted = true;
+    if (baseline) fileState.lastAfterBlob = baseline;
+    if (existed && baseline && baseline !== fileState.baselineBlob)
+    {
+      // The earlier turn still has a pending cumulative diff.
+      fileState.reviewed = false;
+    }
+    else
+    {
+      fileState.status = "reverted";
+      fileState.reviewed = true;
+      state.comments = state.comments.filter((c) => c.relPath !== relPath);
+    }
     await writeWorkspaceState(storeRoot, state);
 
     return {
       ok: true,
-      message: fileState.baselineExisted
+      message: existed
         ? `Reverted '${relPath}' to pre-edit baseline.`
         : `Deleted newly created file '${relPath}'.`,
       relPath,
-      fileStatus: "reverted",
+      fileStatus: fileState.status,
     };
   });
 }
 
-export async function revertTrackedHunk(options: {
+export async function revertTrackedHunk(options: ReviewScope & {
   workspaceId: string;
   relPath: string;
   hunkIndex: number;
   expectedHeader?: string;
-  conversationId?: string;
   contextLines?: number;
   env?: NodeJS.ProcessEnv;
 }): Promise<RevertResult>
@@ -2014,24 +2102,19 @@ export async function revertTrackedHunk(options: {
       };
     }
 
-    // In conversation mode, diff against that conversation's first pre-edit snapshot.
-    let baselineBlobHash: string | null = fileState.baselineBlob;
-    if (options.conversationId)
+    const scoped = options.conversationId || options.turnId;
+    const range = scoped ? (await conversationFiles(state, options, env)).get(relPath) : undefined;
+    if (scoped && !range?.isLiveLatest)
     {
-      const targetConvId = options.conversationId;
-      for (const b of state.batches)
-      {
-        if ((b.conversationId || "default") !== targetConvId) continue;
-        const entry = b.files.find((f) => f.relPath === relPath);
-        if (entry)
-        {
-          baselineBlobHash = entry.beforeBlob;
-          break;
-        }
-      }
+      return { ok: false, message: "Historical snapshots are read-only.", relPath };
     }
 
+    const baselineBlobHash = range ? range.first.beforeBlob : fileState.baselineBlob;
     const baseBuf = await readBlob(storeRoot, options.workspaceId, baselineBlobHash);
+    if (range?.first.beforeExisted && !baseBuf)
+    {
+      return { ok: false, message: "Baseline snapshot missing.", relPath };
+    }
     if (
       isLikelyBinary(currentBuf) ||
       (baseBuf !== null && isLikelyBinary(baseBuf))
@@ -2145,6 +2228,7 @@ export async function revertTrackedHunk(options: {
     const newHash = sha256Buffer(updatedBuf);
     fileState.lastAfterBlob = await writeBlob(storeRoot, options.workspaceId, updatedBuf);
     fileState.lastTouchedAt = Date.now();
+    if (range && options.turnId && newHash === baselineBlobHash) range.last.turnReverted = true;
 
     // Auto-mark reverted when disk content now matches baseline byte-for-byte.
     if (fileState.baselineExisted && fileState.baselineBlob && newHash === fileState.baselineBlob)
@@ -2165,7 +2249,7 @@ export async function revertTrackedHunk(options: {
   });
 }
 
-export async function setFileReviewed(options: {
+export async function setFileReviewed(options: ReviewScope & {
   workspaceId: string;
   relPath: string;
   reviewed: boolean;
@@ -2179,7 +2263,8 @@ export async function setFileReviewed(options: {
   return withWorkspaceLock(options.workspaceId, async () =>
   {
     const state = await readWorkspaceState(storeRoot, options.workspaceId);
-    if (!state || !state.files[relPath])
+    if (!state || !state.files[relPath] || ((options.conversationId || options.turnId) &&
+      !(await conversationFiles(state, options, env)).get(relPath)?.isLiveLatest))
     {
       return { ok: false, relPath, reviewed: false };
     }
@@ -2189,7 +2274,7 @@ export async function setFileReviewed(options: {
   });
 }
 
-export async function acceptTrackedFiles(options: {
+export async function acceptTrackedFiles(options: ReviewScope & {
   workspaceId: string;
   relPaths?: string[];
   env?: NodeJS.ProcessEnv;
@@ -2209,6 +2294,7 @@ export async function acceptTrackedFiles(options: {
     const targets = options.relPaths
       ? new Set(options.relPaths.map((p) => toPosixPath(p)))
       : null;
+    const scope = options.conversationId || options.turnId ? await conversationFiles(state, options, env) : null;
 
     let acceptedCount = 0;
     const acceptedSet = new Set<string>();
@@ -2216,6 +2302,7 @@ export async function acceptTrackedFiles(options: {
     {
       if (file.status !== "pending") continue;
       if (targets && !targets.has(file.relPath)) continue;
+      if (scope && !scope.get(file.relPath)?.isLiveLatest) continue;
       file.status = "accepted";
       file.reviewed = true;
       acceptedSet.add(file.relPath);
@@ -2715,7 +2802,7 @@ export async function recordNativePostEdit(options: {
   targetPaths: string[];
   toolArgs?: Record<string, unknown>;
   env?: NodeJS.ProcessEnv;
-}): Promise<{ ok: boolean; recordedCount: number }>
+}): Promise<{ ok: boolean; recordedCount: number; reviewUrl?: string }>
 {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
@@ -2748,7 +2835,7 @@ export async function recordNativePostEdit(options: {
     let existed = true;
     let originalBuffer: Buffer | null = null;
 
-    if (prevTracked && prevTracked.lastAfterBlob)
+    if (prevTracked?.lastAfterBlob && !(prevTracked.status === "reverted" && !prevTracked.baselineExisted))
     {
       // Use the last known post-edit content as the before-snapshot for this batch.
       originalBuffer = await readBlob(storeRoot, workspaceId, prevTracked.lastAfterBlob);
@@ -2815,7 +2902,7 @@ export async function recordNativePostEdit(options: {
       ? `${options.toolName}: ${writes[0]!.relPath}`
       : `${options.toolName}: ${writes.length} files`;
 
-  await recordApplyEditsBatch({
+  const { reviewUrl } = await recordApplyEditsBatch({
     workspacePath,
     writes,
     summary,
@@ -2826,7 +2913,7 @@ export async function recordNativePostEdit(options: {
     env,
   });
 
-  return { ok: true, recordedCount: writes.length };
+  return { ok: true, recordedCount: writes.length, reviewUrl };
 }
 
 /**
@@ -2949,7 +3036,7 @@ export interface UnreportedConversationSummary
 
 /**
  * Checks whether a conversation has newly recorded edits since its last turn-end report.
- * If so, advances the reported cursor and returns the merged conversation file summary.
+ * If so, advances the cursor and reports the latest turn's files.
  */
 export async function consumeUnreportedConversationSummary(options: {
   conversationId: string;
@@ -3035,15 +3122,16 @@ export async function consumeUnreportedConversationSummary(options: {
     {
       const view = await getWorkspaceStateView(match.workspaceId, env);
       const conv = view?.conversations.find((c) => c.conversationId === conversationId);
-      if (!view || !conv || conv.files.length === 0) continue;
+      const turn = conv?.turns[0];
+      if (!view || !conv || !turn?.files.length) continue;
       return {
         workspaceId: view.workspaceId,
         workspacePath: view.workspacePath,
         conversationId,
         conversationTitle: conv.title,
         totalBatchCount: match.totalBatchCount,
-        newBatchCount: match.newBatchCount,
-        files: conv.files,
+        newBatchCount: Math.min(match.newBatchCount, turn.batchCount),
+        files: turn.files,
       };
     }
   }
@@ -3051,16 +3139,16 @@ export async function consumeUnreportedConversationSummary(options: {
   return null;
 }
 
-/**
- * Finds the workspaceId that contains edits for a given conversationId.
- */
-export async function findWorkspaceByConversation(
+// Reply links select the exact batch's whole turn, even when the same
+// conversation later wrote to a different workspace.
+export async function findReviewContext(
   conversationId: string,
+  batchId: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ workspaceId: string; workspacePath: string } | null>
+): Promise<{ workspaceId: string; workspacePath: string; conversationId: string; turnId?: string } | null>
 {
   const cid = conversationId.trim();
-  if (!cid) return null;
+  if (!cid && !batchId) return null;
   const storeRoot = resolveReviewStoreRoot(env);
   const wsParent = path.join(storeRoot, "workspaces");
   let ids: string[];
@@ -3078,6 +3166,18 @@ export async function findWorkspaceByConversation(
   {
     const st = await readWorkspaceState(storeRoot, id);
     if (!st) continue;
+    if (batchId)
+    {
+      const batch = st.batches.find((b) => b.batchId === batchId || b.turnId === batchId);
+      if (!batch) continue;
+      if (!batch.turnId) await groupLegacyBatches(st.batches, env);
+      return {
+        workspaceId: st.workspaceId,
+        workspacePath: st.workspacePath,
+        conversationId: batch.conversationId || "default",
+        turnId: batch.turnId,
+      };
+    }
     let latestTs = 0;
     for (const b of st.batches)
     {
@@ -3092,5 +3192,5 @@ export async function findWorkspaceByConversation(
     }
   }
 
-  return best ? { workspaceId: best.workspaceId, workspacePath: best.workspacePath } : null;
+  return best ? { workspaceId: best.workspaceId, workspacePath: best.workspacePath, conversationId: cid } : null;
 }
