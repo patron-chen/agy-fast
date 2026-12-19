@@ -463,9 +463,14 @@ var UPDATER_RUNTIME_FILES = [
   "rules/AGENTS.md",
   "assets/logo.svg",
   "dist/mcp-server.mjs",
+  "dist/review-app.html",
+  "dist/review-hook.mjs",
   "dist/session-start.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
+  "sidecars/review/sidecar.json",
+  "sidecars/review/main.mjs",
+  "sidecars/review/review-sidecar.html",
   "scripts/install.mjs",
   "LICENSE"
 ];

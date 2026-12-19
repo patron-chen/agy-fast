@@ -2289,6 +2289,7 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
 export interface RunApplyEditsOptions {
   env?: NodeJS.ProcessEnv;
   toolSummary?: string;
+  defaultWorkspaceRoot?: string;
 }
 
 async function recordCommittedReviewBatch(
@@ -2298,8 +2299,10 @@ async function recordCommittedReviewBatch(
   counts: ReturnType<typeof collectReviewCounts>,
   verifyStatus?: string,
   env: NodeJS.ProcessEnv = process.env,
+  defaultWorkspaceRoot?: string,
 ): Promise<Record<string, unknown> | undefined> {
   const writes: RecordedApplyWrite[] = [];
+  const writeCounts: Array<{ addedLines: number; deletedLines: number } | undefined> = [];
   for (const p of plans) {
     if (p.isNoOp) continue;
     writes.push({
@@ -2313,6 +2316,8 @@ async function recordCommittedReviewBatch(
       hunkCount: p.hunkCount,
       lineDelta: p.lineDelta,
     });
+    // Match line stats positionally so re-rooting relPath to the primary project preserves counts.
+    writeCounts.push(counts.byPath.get(p.relPath));
   }
   if (writes.length === 0) {
     return undefined;
@@ -2323,6 +2328,7 @@ async function recordCommittedReviewBatch(
       writes,
       summary,
       ...(verifyStatus ? { verifyStatus } : {}),
+      ...(defaultWorkspaceRoot ? { defaultWorkspaceRoot } : {}),
       env,
     });
     return {
@@ -2333,7 +2339,7 @@ async function recordCommittedReviewBatch(
       conversationId: rec.conversationId,
       conversationTitle: rec.conversationTitle,
       pendingCount: rec.pendingCount,
-      changedFiles: rec.changedFiles.map((file) => ({ ...file, ...counts.byPath.get(file.relPath) })),
+      changedFiles: rec.changedFiles.map((file, idx) => ({ ...file, ...writeCounts[idx] })),
       ...(counts.totals ? { diffTotals: counts.totals } : {}),
     };
   } catch {
@@ -2935,7 +2941,15 @@ export async function runApplyEdits(
       ? `Edited ${plans.find((p) => !p.isNoOp)?.relPath ?? "1 file"}`
       : `Edited ${writtenCount} files`);
   const recordReview = (verifyStatus?: string) => review
-    ? recordCommittedReviewBatch(baseCwd, plans, batchSummary, review, verifyStatus, options.env)
+    ? recordCommittedReviewBatch(
+        baseCwd,
+        plans,
+        batchSummary,
+        review,
+        verifyStatus,
+        options.env,
+        options.defaultWorkspaceRoot,
+      )
     : undefined;
 
   if (bestEffort && errors.length > 0) {

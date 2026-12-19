@@ -3,15 +3,15 @@
 
 // src/sidecar-review.ts
 import { readFileSync } from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
 // src/utils/review-store.ts
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs3 } from "node:fs";
-import os2 from "node:os";
-import path4 from "node:path";
+import { existsSync, promises as fs3, readdirSync } from "node:fs";
+import os3 from "node:os";
+import path5 from "node:path";
 
 // src/utils/fs-utils.ts
 import path from "node:path";
@@ -52,79 +52,13 @@ function isLikelyBinary(buf) {
   return false;
 }
 
-// src/utils/review-turns.ts
-import { promises as fs } from "node:fs";
+// src/utils/mcp-cwd.ts
 import os from "node:os";
-import path2 from "node:path";
-function awaitsAnswer(step) {
-  if (step.tool_calls?.some((call) => call.name === "ask_question")) return true;
-  const text = step.content?.trim() ?? "";
-  return /[?？]$/.test(text) && !text.includes("sidecar://agy-fast/review/");
-}
-async function readTurnTimeline(file) {
-  const starts = [];
-  let waiting = false;
-  let canStart = true;
-  const raw = file ? await fs.readFile(file, "utf8").catch(() => "") : "";
-  for (const line of raw.split("\n")) {
-    if (!line.includes("USER_INPUT") && !line.includes("PLANNER_RESPONSE")) continue;
-    try {
-      const step = JSON.parse(line);
-      if (step.type === "PLANNER_RESPONSE") {
-        waiting = awaitsAnswer(step);
-        canStart = !waiting && step.status === "DONE" && !step.tool_calls?.length && Boolean(step.content?.trim());
-      } else if (step.type === "USER_INPUT") {
-        const timestamp = Date.parse(step.created_at ?? "");
-        if (canStart && Number.isFinite(timestamp)) {
-          const prompt = step.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1]?.trim();
-          starts.push({ timestamp, prompt: prompt?.slice(0, 240) });
-        }
-        waiting = false;
-        canStart = false;
-      }
-    } catch {
-    }
-  }
-  return { starts, waiting };
-}
-async function legacyTurnStarts(conversationId, env) {
-  if (conversationId === "default" || !/^[\w-]+$/.test(conversationId)) return [];
-  const home = env.GEMINI_HOME || path2.join(os.homedir(), ".gemini");
-  for (const client of ["antigravity", "antigravity-ide", "antigravity-cli"]) {
-    const file = path2.join(home, client, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
-    const { starts } = await readTurnTimeline(file);
-    if (starts.length) return starts;
-  }
-  return [];
-}
-async function groupLegacyBatches(batches, env) {
-  const legacy = /* @__PURE__ */ new Map();
-  for (const batch of batches) {
-    if (batch.turnId) continue;
-    const cid = batch.conversationId || "default";
-    const group = legacy.get(cid) ?? [];
-    group.push(batch);
-    legacy.set(cid, group);
-  }
-  for (const [cid, group] of legacy) {
-    const starts = group.length > 1 ? await legacyTurnStarts(cid, env) : [];
-    let turnId = group[0].batchId;
-    let index = -1;
-    for (const batch of group) {
-      while (index + 1 < starts.length && starts[index + 1].timestamp <= batch.timestamp) {
-        index++;
-        turnId = batch.batchId;
-      }
-      batch.turnId = turnId;
-      const prompt = starts[index]?.prompt;
-      if (prompt) batch.userPrompt = prompt;
-    }
-  }
-}
+import path3 from "node:path";
 
 // src/utils/session-workspace.ts
-import fs2 from "node:fs";
-import path3 from "node:path";
+import fs from "node:fs";
+import path2 from "node:path";
 
 // src/utils/exec-utils.ts
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -167,16 +101,142 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 
 // src/utils/session-workspace.ts
 function canonicalizeDirSync(dirPath) {
-  const resolved = path3.resolve(dirPath);
+  const resolved = path2.resolve(dirPath);
   try {
-    return typeof fs2.realpathSync.native === "function" ? fs2.realpathSync.native(resolved) : fs2.realpathSync(resolved);
+    return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
   } catch {
     return resolved;
+  }
+}
+function isSameOrSubdir(candidate, root) {
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const normRoot = caseInsensitive ? root.toLowerCase() : root;
+  const rel = path2.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path2.sep}`) && !path2.isAbsolute(rel);
+}
+
+// src/utils/mcp-cwd.ts
+function isExplicitAbsolutePath(trimmed, platform = process.platform) {
+  if (!trimmed) return false;
+  if (platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
+  }
+  return path3.posix.isAbsolute(trimmed);
+}
+function isSameDir(a, b, platform = process.platform) {
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
+  const pathMod = platform === "win32" ? path3.win32 : path3.posix;
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
+  const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
+  const rel = pathMod.relative(normContainer, normTarget);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
+}
+function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
+  const pathMod = platform === "win32" ? path3.win32 : path3.posix;
+  const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
+  if (pathMod.parse(canonCwd).root === canonCwd) {
+    return { dir: canonCwd, place: "the filesystem root" };
+  }
+  const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
+  const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isExplicitAbsolutePath(h, platform));
+  if (homes.length === 0 && env === process.env && platform === process.platform) {
+    try {
+      const osHome = os.homedir();
+      if (isExplicitAbsolutePath(osHome, platform)) homes.push(osHome);
+    } catch {
+    }
+  }
+  for (const home of homes) {
+    const canonHome = platform === process.platform ? canonicalizeDirSync(home) : pathMod.resolve(home);
+    if (!home || pathMod.parse(canonHome).root === canonHome) continue;
+    if (isSameDir(canonCwd, canonHome, platform)) {
+      return { dir: canonCwd, place: "the home directory" };
+    }
+    if (isSameOrWithinDir(canonHome, canonCwd, platform)) {
+      return { dir: canonCwd, place: "an ancestor of the home directory" };
+    }
+  }
+  return null;
+}
+
+// src/utils/review-turns.ts
+import { promises as fs2 } from "node:fs";
+import os2 from "node:os";
+import path4 from "node:path";
+function awaitsAnswer(step) {
+  if (step.tool_calls?.some((call) => call.name === "ask_question")) return true;
+  const text = step.content?.trim() ?? "";
+  return /[?？]$/.test(text) && !text.includes("sidecar://agy-fast/review/");
+}
+async function readTurnTimeline(file) {
+  const starts = [];
+  let waiting = false;
+  let canStart = true;
+  const raw = file ? await fs2.readFile(file, "utf8").catch(() => "") : "";
+  for (const line of raw.split("\n")) {
+    if (!line.includes("USER_INPUT") && !line.includes("PLANNER_RESPONSE")) continue;
+    try {
+      const step = JSON.parse(line);
+      if (step.type === "PLANNER_RESPONSE") {
+        waiting = awaitsAnswer(step);
+        canStart = !waiting && step.status === "DONE" && !step.tool_calls?.length && Boolean(step.content?.trim());
+      } else if (step.type === "USER_INPUT") {
+        const timestamp = Date.parse(step.created_at ?? "");
+        if (canStart && Number.isFinite(timestamp)) {
+          const prompt = step.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1]?.trim();
+          starts.push({ timestamp, prompt: prompt?.slice(0, 240) });
+        }
+        waiting = false;
+        canStart = false;
+      }
+    } catch {
+    }
+  }
+  return { starts, waiting };
+}
+async function legacyTurnStarts(conversationId, env) {
+  if (conversationId === "default" || !/^[\w-]+$/.test(conversationId)) return [];
+  const home = env.GEMINI_HOME || path4.join(os2.homedir(), ".gemini");
+  for (const client of ["antigravity", "antigravity-ide", "antigravity-cli"]) {
+    const file = path4.join(home, client, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+    const { starts } = await readTurnTimeline(file);
+    if (starts.length) return starts;
+  }
+  return [];
+}
+async function groupLegacyBatches(batches, env) {
+  const legacy = /* @__PURE__ */ new Map();
+  for (const batch of batches) {
+    if (batch.turnId) continue;
+    const cid = batch.conversationId || "default";
+    const group = legacy.get(cid) ?? [];
+    group.push(batch);
+    legacy.set(cid, group);
+  }
+  for (const [cid, group] of legacy) {
+    const starts = group.length > 1 ? await legacyTurnStarts(cid, env) : [];
+    let turnId = group[0].batchId;
+    let index = -1;
+    for (const batch of group) {
+      while (index + 1 < starts.length && starts[index + 1].timestamp <= batch.timestamp) {
+        index++;
+        turnId = batch.batchId;
+      }
+      batch.turnId = turnId;
+      const prompt = starts[index]?.prompt;
+      if (prompt) batch.userPrompt = prompt;
+    }
   }
 }
 
 // src/utils/review-store.ts
 var DEFAULT_MAX_STORE_MB = 100;
+var MAX_BATCHES_PER_WORKSPACE = 200;
 var MAX_DIFF_LINES_FOR_MYERS = 16e3;
 var MAX_MYERS_EDIT_DISTANCE = 4e3;
 var workspaceLocks = /* @__PURE__ */ new Map();
@@ -201,13 +261,13 @@ function withWorkspaceLock(key, fn) {
 function resolveReviewStoreRoot(env = process.env) {
   const explicit = env.AGY_FAST_REVIEW_DIR?.trim();
   if (explicit) {
-    return path4.resolve(explicit);
+    return path5.resolve(explicit);
   }
   const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
   if (cacheDir) {
-    return path4.join(path4.resolve(cacheDir), "review-store");
+    return path5.join(path5.resolve(cacheDir), "review-store");
   }
-  return path4.join(os2.homedir(), ".gemini", "cache", "agy-fast", "review-store");
+  return path5.join(os3.homedir(), ".gemini", "cache", "agy-fast", "review-store");
 }
 function getMaxStoreBytes(env = process.env) {
   const raw = env.AGY_FAST_REVIEW_MAX_MB?.trim();
@@ -219,20 +279,28 @@ function getMaxStoreBytes(env = process.env) {
   }
   return DEFAULT_MAX_STORE_MB * 1024 * 1024;
 }
+function computeWorkspaceId(workspacePath) {
+  const canonical = canonicalizeDirSync(workspacePath);
+  const key = process.platform === "win32" || process.platform === "darwin" ? canonical.toLowerCase() : canonical;
+  return createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16);
+}
 function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 function workspaceDirPath(storeRoot, workspaceId) {
-  return path4.join(storeRoot, "workspaces", workspaceId);
+  return path5.join(storeRoot, "workspaces", workspaceId);
 }
 function workspaceStatePath(storeRoot, workspaceId) {
-  return path4.join(workspaceDirPath(storeRoot, workspaceId), "state.json");
+  return path5.join(workspaceDirPath(storeRoot, workspaceId), "state.json");
 }
 function workspaceBlobsDir(storeRoot, workspaceId) {
-  return path4.join(workspaceDirPath(storeRoot, workspaceId), "blobs");
+  return path5.join(workspaceDirPath(storeRoot, workspaceId), "blobs");
 }
 function blobFilePath(storeRoot, workspaceId, hash) {
-  return path4.join(workspaceBlobsDir(storeRoot, workspaceId), `${hash}.bin`);
+  return path5.join(workspaceBlobsDir(storeRoot, workspaceId), `${hash}.bin`);
+}
+function activeConversationsPath(storeRoot) {
+  return path5.join(storeRoot, "active-conversations.json");
 }
 function formatConversationTitle(conversationId, userInput, fallbackSummary) {
   const cleaned = (userInput ?? "").replace(/\s+/g, " ").trim();
@@ -248,8 +316,84 @@ function formatConversationTitle(conversationId, userInput, fallbackSummary) {
   }
   return `\u5BF9\u8BDD ${conversationId.slice(0, 8)}`;
 }
+async function readActiveConversationFile(storeRoot) {
+  try {
+    const raw = await fs3.readFile(activeConversationsPath(storeRoot), "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === 1 && parsed.byWorkspace && typeof parsed.byWorkspace === "object") {
+      return parsed;
+    }
+  } catch {
+  }
+  return { version: 1, byWorkspace: {} };
+}
+async function copyBlobBetweenWorkspaces(storeRoot, fromWsId, toWsId, hash) {
+  if (!hash || fromWsId === toWsId) {
+    return;
+  }
+  const dest = blobFilePath(storeRoot, toWsId, hash);
+  try {
+    await fs3.access(dest);
+    return;
+  } catch {
+  }
+  const buf = await readBlob(storeRoot, fromWsId, hash);
+  if (buf !== null) {
+    await atomicWriteFile(dest, buf);
+  }
+}
+async function removeEmptyWorkspaceDir(storeRoot, workspaceId) {
+  const wsDir = workspaceDirPath(storeRoot, workspaceId);
+  const blobsDir = workspaceBlobsDir(storeRoot, workspaceId);
+  try {
+    const blobFiles = await fs3.readdir(blobsDir);
+    for (const name of blobFiles) {
+      await fs3.unlink(path5.join(blobsDir, name)).catch(() => {
+      });
+    }
+    await fs3.rmdir(blobsDir).catch(() => {
+    });
+  } catch {
+  }
+  await fs3.unlink(workspaceStatePath(storeRoot, workspaceId)).catch(() => {
+  });
+  await fs3.rmdir(wsDir).catch(() => {
+  });
+}
+function mergeTrackedFileIntoState(targetState, relPath, absPath, incoming) {
+  const existing = targetState.files[relPath];
+  if (!existing) {
+    targetState.files[relPath] = {
+      ...incoming,
+      relPath,
+      absPath,
+      batchIds: [...incoming.batchIds]
+    };
+    return;
+  }
+  const keepIncomingBaseline = incoming.firstTouchedAt < existing.firstTouchedAt;
+  const keepIncomingLatest = incoming.lastTouchedAt >= existing.lastTouchedAt;
+  const mergedBatchIds = /* @__PURE__ */ new Set([...existing.batchIds, ...incoming.batchIds]);
+  const status = existing.status === "pending" || incoming.status === "pending" ? "pending" : keepIncomingLatest ? incoming.status : existing.status;
+  const reviewed = status === "pending" ? existing.reviewed && incoming.reviewed : true;
+  targetState.files[relPath] = {
+    relPath,
+    absPath: keepIncomingLatest ? absPath : existing.absPath,
+    status,
+    reviewed,
+    created: keepIncomingBaseline ? incoming.created : existing.created,
+    baselineExisted: keepIncomingBaseline ? incoming.baselineExisted : existing.baselineExisted,
+    baselineBlob: keepIncomingBaseline ? incoming.baselineBlob : existing.baselineBlob,
+    baselineMode: keepIncomingBaseline ? incoming.baselineMode : existing.baselineMode,
+    lastAfterBlob: keepIncomingLatest ? incoming.lastAfterBlob : existing.lastAfterBlob,
+    firstTouchedAt: Math.min(existing.firstTouchedAt, incoming.firstTouchedAt),
+    lastTouchedAt: Math.max(existing.lastTouchedAt, incoming.lastTouchedAt),
+    editCount: existing.editCount + incoming.editCount,
+    batchIds: [...mergedBatchIds]
+  };
+}
 async function atomicWriteFile(filePath, data, mode) {
-  const dir = path4.dirname(filePath);
+  const dir = path5.dirname(filePath);
   await fs3.mkdir(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
@@ -260,7 +404,19 @@ async function atomicWriteFile(filePath, data, mode) {
       } catch {
       }
     }
-    await fs3.rename(tmpPath, filePath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs3.rename(tmpPath, filePath);
+        break;
+      } catch (err) {
+        const code = err.code;
+        const retryable = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+        if (!retryable || attempt >= 5) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+      }
+    }
   } catch (err) {
     try {
       await fs3.unlink(tmpPath);
@@ -565,27 +721,296 @@ function buildUnifiedDiffHunks(oldLines, newLines, contextLines = 3) {
   }
   return { hunks, addedLines, deletedLines, truncated };
 }
-function isPathInsideWorkspace(workspacePath, targetPath) {
-  const canonRoot = canonicalizeDirSync(workspacePath);
-  const resolvedTarget = path4.resolve(targetPath);
-  const normRoot = process.platform === "win32" || process.platform === "darwin" ? canonRoot.toLowerCase() : canonRoot;
-  const normTarget = process.platform === "win32" || process.platform === "darwin" ? resolvedTarget.toLowerCase() : resolvedTarget;
-  const rel = path4.relative(normRoot, normTarget);
-  if (!rel || rel === ".") {
+function normalizePathForCmp(p) {
+  return process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p;
+}
+function canonicalizeFilePathSync(filePath) {
+  const resolved = path5.resolve(filePath);
+  const dir = path5.dirname(resolved);
+  const base = path5.basename(resolved);
+  if (!base || dir === resolved) {
+    return resolved;
+  }
+  return path5.join(canonicalizeDirSync(dir), base);
+}
+function isStrictSubdir(candidate, ancestor) {
+  const canonCand = canonicalizeDirSync(candidate);
+  const canonAnc = canonicalizeDirSync(ancestor);
+  if (normalizePathForCmp(canonCand) === normalizePathForCmp(canonAnc)) {
     return false;
   }
-  if (rel.startsWith("..") || path4.isAbsolute(rel)) {
+  return isSameOrSubdir(canonCand, canonAnc);
+}
+function isValidProjectRoot(dirPath, env) {
+  if (!dirPath || !path5.isAbsolute(dirPath)) {
     return false;
   }
-  const segments = toPosixPath(rel).split("/");
+  const canon = canonicalizeDirSync(dirPath);
+  return detectNonWorkspaceCwd(env, canon) === null;
+}
+function findShallowestStrictAncestor(targetDir, candidates, env) {
+  const canonTarget = canonicalizeDirSync(targetDir);
+  let best = null;
+  for (const cand of candidates) {
+    if (!isValidProjectRoot(cand, env)) continue;
+    const canonCand = canonicalizeDirSync(cand);
+    if (!isStrictSubdir(canonTarget, canonCand)) continue;
+    if (!best || canonCand.length < best.length) {
+      best = canonCand;
+    }
+  }
+  return best;
+}
+function isSafeRevertTarget(absPath) {
+  if (!absPath || !path5.isAbsolute(absPath)) {
+    return false;
+  }
+  const canon = canonicalizeFilePathSync(absPath);
+  if (path5.parse(canon).root === canon) {
+    return false;
+  }
+  const segments = toPosixPath(canon).split("/");
   if (segments.includes(".git")) {
     return false;
   }
   return true;
 }
+function computeTrackedRelPath(workspacePath, absPath) {
+  const canonRoot = canonicalizeDirSync(workspacePath);
+  const canonTarget = canonicalizeFilePathSync(absPath);
+  const rel = path5.relative(normalizePathForCmp(canonRoot), normalizePathForCmp(canonTarget));
+  if (rel && rel !== "." && !rel.startsWith("..") && !path5.isAbsolute(rel)) {
+    const exactRel = path5.relative(canonRoot, canonTarget);
+    return { relPath: toPosixPath(exactRel), external: false };
+  }
+  return { relPath: toPosixPath(canonTarget), external: true };
+}
+function isExternalToWorkspace(workspacePath, absPath) {
+  const canonRoot = canonicalizeDirSync(workspacePath);
+  const canonTarget = canonicalizeFilePathSync(absPath);
+  const rel = path5.relative(normalizePathForCmp(canonRoot), normalizePathForCmp(canonTarget));
+  return !rel || rel === "." || rel.startsWith("..") || path5.isAbsolute(rel);
+}
+var consolidationFingerprints = /* @__PURE__ */ new Map();
+async function unifyMergedConversationTurns(batches, batchOriginWs, env) {
+  const byConv = /* @__PURE__ */ new Map();
+  for (const b of batches) {
+    const cid = b.conversationId || "default";
+    const list = byConv.get(cid) ?? [];
+    list.push(b);
+    byConv.set(cid, list);
+  }
+  for (const [cid, convBatches] of byConv) {
+    const origins = new Set(convBatches.map((b) => batchOriginWs.get(b.batchId) ?? ""));
+    if (origins.size <= 1 || convBatches.length <= 1) continue;
+    convBatches.sort((a, b) => a.timestamp - b.timestamp);
+    const starts = await legacyTurnStarts(cid, env);
+    if (starts.length > 0) {
+      let currentTurnId2 = convBatches[0].batchId;
+      let startIdx = -1;
+      for (const b of convBatches) {
+        while (startIdx + 1 < starts.length && starts[startIdx + 1].timestamp <= b.timestamp) {
+          startIdx++;
+          currentTurnId2 = b.batchId;
+        }
+        b.turnId = currentTurnId2;
+        const prompt = starts[startIdx]?.prompt;
+        if (prompt && b.batchId === currentTurnId2) {
+          b.userPrompt = prompt;
+        }
+      }
+      continue;
+    }
+    let currentTurnId = convBatches[0].batchId;
+    let prevEnded = Boolean(convBatches[0].turnEnded);
+    const originTurnMap = /* @__PURE__ */ new Map();
+    for (let i = 0; i < convBatches.length; i++) {
+      const b = convBatches[i];
+      const originKey = `${batchOriginWs.get(b.batchId) ?? ""}:${b.turnId ?? b.batchId}`;
+      const mapped = originTurnMap.get(originKey);
+      if (i > 0 && !mapped && prevEnded) {
+        currentTurnId = b.batchId;
+      } else if (mapped) {
+        currentTurnId = mapped;
+      }
+      originTurnMap.set(originKey, currentTurnId);
+      b.turnId = currentTurnId;
+      prevEnded = Boolean(b.turnEnded);
+    }
+  }
+}
+async function consolidateFragmentedWorkspaces(storeRoot, env) {
+  const wsParent = path5.join(storeRoot, "workspaces");
+  const wsIds = await fs3.readdir(wsParent).catch(() => []);
+  if (wsIds.length === 0) {
+    return;
+  }
+  const activeStat = await fs3.stat(activeConversationsPath(storeRoot)).catch(() => null);
+  const fingerprint = `${[...wsIds].sort().join(",")}|${activeStat?.mtimeMs ?? 0}`;
+  if (consolidationFingerprints.get(storeRoot) === fingerprint) {
+    return;
+  }
+  await withWorkspaceLock("__consolidate__", async () => {
+    const currentIds = await fs3.readdir(wsParent).catch(() => []);
+    const states = [];
+    for (const id of currentIds) {
+      const st = await readWorkspaceState(storeRoot, id);
+      if (st && st.workspacePath) {
+        states.push(st);
+      }
+    }
+    const activeData = await readActiveConversationFile(storeRoot);
+    const activeWsPaths = Object.values(activeData.byWorkspace ?? {}).map((e) => e.workspacePath).filter((p) => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+    const activeConvPaths = Object.values(activeData.byConversation ?? {}).map((e) => e.workspacePath).filter((p) => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+    const statePaths = states.map((s) => s.workspacePath).filter((p) => isValidProjectRoot(p, env));
+    const allValidRoots = [.../* @__PURE__ */ new Set([...statePaths, ...activeWsPaths, ...activeConvPaths])];
+    const childrenByParent = /* @__PURE__ */ new Map();
+    for (const st of states) {
+      if (!isValidProjectRoot(st.workspacePath, env)) continue;
+      const parentPath = findShallowestStrictAncestor(st.workspacePath, allValidRoots, env);
+      if (!parentPath) continue;
+      const parentId = computeWorkspaceId(parentPath);
+      if (parentId === st.workspaceId) continue;
+      const group = childrenByParent.get(parentId) ?? { parentPath, children: [] };
+      group.children.push(st);
+      childrenByParent.set(parentId, group);
+    }
+    for (const [parentId, { parentPath, children }] of childrenByParent) {
+      const childIds = children.map((c) => c.workspaceId).sort();
+      const lockIds = [parentId, ...childIds].sort();
+      const runWithLocks = async (idx) => {
+        if (idx >= lockIds.length) {
+          const existingParent = await readWorkspaceState(storeRoot, parentId);
+          const parentState = existingParent ?? {
+            version: 1,
+            workspaceId: parentId,
+            workspacePath: parentPath,
+            updatedAt: Date.now(),
+            files: {},
+            batches: [],
+            comments: []
+          };
+          parentState.workspacePath = parentPath;
+          const batchOriginWs = /* @__PURE__ */ new Map();
+          const batchById = /* @__PURE__ */ new Map();
+          for (const b of parentState.batches) {
+            batchOriginWs.set(b.batchId, parentId);
+            batchById.set(b.batchId, b);
+          }
+          const commentById = /* @__PURE__ */ new Map();
+          for (const c of parentState.comments) {
+            commentById.set(c.id, c);
+          }
+          const mergedChildren = [];
+          for (const childRef of children) {
+            const child = await readWorkspaceState(storeRoot, childRef.workspaceId);
+            if (!child) continue;
+            mergedChildren.push(child);
+            const childBlobsDir = workspaceBlobsDir(storeRoot, child.workspaceId);
+            const blobNames = await fs3.readdir(childBlobsDir).catch(() => []);
+            for (const name of blobNames) {
+              if (!name.endsWith(".bin")) continue;
+              const hash = name.slice(0, -4);
+              await copyBlobBetweenWorkspaces(storeRoot, child.workspaceId, parentId, hash);
+            }
+            for (const b of child.batches) {
+              if (batchById.has(b.batchId)) continue;
+              const remappedFiles = b.files.map((f) => {
+                const canonAbs = canonicalizeFilePathSync(f.absPath);
+                const { relPath } = computeTrackedRelPath(parentPath, canonAbs);
+                return { ...f, absPath: canonAbs, relPath };
+              });
+              const remappedBatch = { ...b, files: remappedFiles };
+              batchOriginWs.set(remappedBatch.batchId, child.workspaceId);
+              batchById.set(remappedBatch.batchId, remappedBatch);
+            }
+            for (const file of Object.values(child.files)) {
+              const canonAbs = canonicalizeFilePathSync(file.absPath);
+              const { relPath } = computeTrackedRelPath(parentPath, canonAbs);
+              mergeTrackedFileIntoState(parentState, relPath, canonAbs, file);
+            }
+            for (const c of child.comments) {
+              if (commentById.has(c.id)) continue;
+              const absCandidate = path5.isAbsolute(c.relPath) ? c.relPath : path5.resolve(child.workspacePath, c.relPath);
+              const { relPath } = computeTrackedRelPath(parentPath, absCandidate);
+              commentById.set(c.id, { ...c, relPath });
+            }
+            if (child.reportedByConversation) {
+              parentState.reportedByConversation = parentState.reportedByConversation ?? {};
+              for (const [cid, batchId] of Object.entries(child.reportedByConversation)) {
+                if (!parentState.reportedByConversation[cid]) {
+                  parentState.reportedByConversation[cid] = batchId;
+                }
+              }
+            }
+          }
+          const allBatches = [...batchById.values()].sort((a, b) => a.timestamp - b.timestamp);
+          await unifyMergedConversationTurns(allBatches, batchOriginWs, env);
+          parentState.batches = allBatches.length > MAX_BATCHES_PER_WORKSPACE ? allBatches.slice(allBatches.length - MAX_BATCHES_PER_WORKSPACE) : allBatches;
+          parentState.comments = [...commentById.values()];
+          await writeWorkspaceState(storeRoot, parentState);
+          for (const child of mergedChildren) {
+            await removeEmptyWorkspaceDir(storeRoot, child.workspaceId);
+          }
+          return;
+        }
+        await withWorkspaceLock(lockIds[idx], () => runWithLocks(idx + 1));
+      };
+      await runWithLocks(0);
+    }
+    await withWorkspaceLock("__active_conversations__", async () => {
+      const data = await readActiveConversationFile(storeRoot);
+      data.byConversation = data.byConversation ?? {};
+      let dirty = false;
+      const wsRootCandidates = [
+        ...Object.values(data.byWorkspace).map((e) => e.workspacePath).filter((p) => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env)),
+        ...allValidRoots
+      ];
+      for (const [k, entry] of Object.entries(data.byWorkspace)) {
+        if (!entry.workspacePath || !isValidProjectRoot(entry.workspacePath, env)) continue;
+        const anc = findShallowestStrictAncestor(entry.workspacePath, wsRootCandidates, env);
+        if (anc) {
+          const ancId = computeWorkspaceId(anc);
+          const existing = data.byWorkspace[ancId];
+          if (!existing || entry.updatedAt > existing.updatedAt) {
+            data.byWorkspace[ancId] = {
+              ...entry,
+              title: existing?.title && !existing.title.startsWith("\u5BF9\u8BDD ") ? existing.title : entry.title,
+              workspacePath: anc
+            };
+          }
+          delete data.byWorkspace[k];
+          dirty = true;
+        }
+      }
+      for (const entry of Object.values(data.byWorkspace)) {
+        if (!entry.conversationId || !entry.workspacePath) continue;
+        const existingConv = data.byConversation[entry.conversationId];
+        if (!existingConv || existingConv.workspacePath && isStrictSubdir(existingConv.workspacePath, entry.workspacePath)) {
+          data.byConversation[entry.conversationId] = entry;
+          dirty = true;
+        }
+      }
+      if (data.latest?.workspacePath && isValidProjectRoot(data.latest.workspacePath, env)) {
+        const anc = findShallowestStrictAncestor(data.latest.workspacePath, wsRootCandidates, env);
+        if (anc) {
+          data.latest = { ...data.latest, workspacePath: anc };
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        await atomicWriteFile(activeConversationsPath(storeRoot), JSON.stringify(data, null, 2));
+      }
+    });
+    const finalIds = await fs3.readdir(wsParent).catch(() => []);
+    const finalStat = await fs3.stat(activeConversationsPath(storeRoot)).catch(() => null);
+    consolidationFingerprints.set(storeRoot, `${[...finalIds].sort().join(",")}|${finalStat?.mtimeMs ?? 0}`);
+  });
+}
 async function listTrackedWorkspaces(env = process.env) {
   const storeRoot = resolveReviewStoreRoot(env);
-  const wsParent = path4.join(storeRoot, "workspaces");
+  await consolidateFragmentedWorkspaces(storeRoot, env);
+  const wsParent = path5.join(storeRoot, "workspaces");
   let entries;
   try {
     entries = await fs3.readdir(wsParent);
@@ -683,6 +1108,7 @@ async function getWorkspaceStateView(workspaceId, env = process.env) {
       status: file.status,
       reviewed: file.reviewed,
       created: file.created,
+      external: isExternalToWorkspace(state.workspacePath, file.absPath),
       source: resolveMergedSource(fileSources.get(file.relPath)),
       externallyModified,
       deletedOnDisk,
@@ -727,6 +1153,7 @@ async function getWorkspaceStateView(workspaceId, env = process.env) {
         status: reverted ? "reverted" : tracked?.status ?? "accepted",
         reviewed: reverted || (tracked?.reviewed ?? false),
         created: first.created,
+        external: isExternalToWorkspace(state.workspacePath, last.absPath),
         source: resolveMergedSource(sources),
         externallyModified: isLiveLatest ? tracked?.externallyModified ?? false : false,
         deletedOnDisk,
@@ -868,7 +1295,7 @@ async function getFileDiff(options) {
   const fileState = state.files[relPath];
   let oldBuf = null;
   let newBuf = null;
-  let absPath = fileState?.absPath ?? path4.resolve(state.workspacePath, relPath);
+  let absPath = fileState?.absPath ?? path5.resolve(state.workspacePath, relPath);
   let created = fileState?.created ?? false;
   let deletedOnDisk = false;
   let externallyModified = false;
@@ -939,6 +1366,7 @@ async function getFileDiff(options) {
       status,
       reviewed: status === "reverted" || (fileState?.reviewed ?? false),
       created,
+      external: isExternalToWorkspace(state.workspacePath, absPath),
       deletedOnDisk,
       externallyModified,
       isBinary: true,
@@ -972,6 +1400,7 @@ async function getFileDiff(options) {
     status,
     reviewed: status === "reverted" || (fileState?.reviewed ?? false),
     created,
+    external: isExternalToWorkspace(state.workspacePath, absPath),
     deletedOnDisk,
     externallyModified,
     isBinary: false,
@@ -998,10 +1427,10 @@ async function revertTrackedFile(options) {
     if (!fileState) {
       return { ok: false, message: `File not tracked: ${relPath}`, relPath };
     }
-    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath)) {
+    if (!isSafeRevertTarget(fileState.absPath)) {
       return {
         ok: false,
-        message: `Refused to revert path outside workspace boundary: ${relPath}`,
+        message: `Refused to revert unsafe path: ${relPath}`,
         relPath
       };
     }
@@ -1083,10 +1512,10 @@ async function revertTrackedHunk(options) {
     if (!fileState) {
       return { ok: false, message: `File not tracked: ${relPath}`, relPath };
     }
-    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath)) {
+    if (!isSafeRevertTarget(fileState.absPath)) {
       return {
         ok: false,
-        message: `Refused to modify path outside workspace boundary: ${relPath}`,
+        message: `Refused to modify unsafe path: ${relPath}`,
         relPath
       };
     }
@@ -1345,7 +1774,7 @@ async function computeDirSizeBytes(dir) {
     return 0;
   }
   for (const entry of entries) {
-    const full = path4.join(dir, entry.name);
+    const full = path5.join(dir, entry.name);
     if (entry.isDirectory()) {
       total += await computeDirSizeBytes(full);
     } else if (entry.isFile()) {
@@ -1381,19 +1810,23 @@ async function removeUnreferencedBlobs(storeRoot, state) {
   } catch {
     return;
   }
+  const graceCutoff = Date.now() - 6e4;
   for (const name of files) {
     if (!name.endsWith(".bin")) continue;
     const hash = name.slice(0, -4);
     if (!refs.has(hash)) {
       try {
-        await fs3.unlink(path4.join(blobsDir, name));
+        const target = path5.join(blobsDir, name);
+        const st = await fs3.stat(target);
+        if (st.mtimeMs >= graceCutoff) continue;
+        await fs3.unlink(target);
       } catch {
       }
     }
   }
 }
 async function pruneStorageIfNeeded(storeRoot, maxBytes) {
-  const wsParent = path4.join(storeRoot, "workspaces");
+  const wsParent = path5.join(storeRoot, "workspaces");
   let wsIds;
   try {
     wsIds = await fs3.readdir(wsParent);
@@ -1437,7 +1870,8 @@ async function findReviewContext(conversationId, batchId, env = process.env) {
   const cid = conversationId.trim();
   if (!cid && !batchId) return null;
   const storeRoot = resolveReviewStoreRoot(env);
-  const wsParent = path4.join(storeRoot, "workspaces");
+  await consolidateFragmentedWorkspaces(storeRoot, env);
+  const wsParent = path5.join(storeRoot, "workspaces");
   let ids;
   try {
     ids = await fs3.readdir(wsParent);
@@ -1473,8 +1907,8 @@ async function findReviewContext(conversationId, batchId, env = process.env) {
 }
 
 // src/sidecar-review.ts
-var __dirname = path5.dirname(fileURLToPath(import.meta.url));
-var HTML_PATH = path5.join(__dirname, "review-sidecar.html");
+var __dirname = path6.dirname(fileURLToPath(import.meta.url));
+var HTML_PATH = path6.join(__dirname, "review-sidecar.html");
 function normalizePayload(raw) {
   if (!raw) return {};
   if (typeof raw === "string") {
@@ -1628,7 +2062,7 @@ var app = new SidecarApp();
 app.page("/", () => {
   try {
     const overridePath = process.env.AGY_FAST_REVIEW_SIDECAR_HTML?.trim();
-    const target = overridePath ? path5.resolve(overridePath) : HTML_PATH;
+    const target = overridePath ? path6.resolve(overridePath) : HTML_PATH;
     return readFileSync(target, "utf8");
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

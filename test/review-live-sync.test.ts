@@ -13,7 +13,7 @@ async function mountSidecar(search = "")
   const ws = { workspaceId: "ws", workspacePath: "/ws", updatedAt: 1 };
   const workspaces = [ws];
   const workspaceSelect = { innerHTML: "" };
-  const file = { relPath: "a.ts", absPath: "/ws/a.ts", status: "pending", isLiveLatest: true };
+  const file = { relPath: "D:/ext/Engine.cpp", absPath: "D:/ext/Engine.cpp", status: "pending", external: true, isLiveLatest: true };
   const turn = (turnId: string, live = true) => ({
     turnId, title: turnId, startedAt: 1000, fileCount: 1, batchCount: 1, files: [{ ...file, isLiveLatest: live }],
   });
@@ -100,6 +100,11 @@ it("opens a reply's whole turn and follows a different link in an already open S
   assert.match(frames.at(-1)!, /value="older" selected/);
   assert.match(frames.at(-1)!, /value="older-1" selected/);
   assert.match(frames.at(-1)!, /class="active" data-action="set-filter" data-filter="all"/);
+  // Removed view modes must not reappear in the Sidecar UI.
+  assert.doesNotMatch(frames.at(-1)!, /set-view-mode|按批次|累计总 Diff|batch-select/);
+  // External files show the 外部 badge and their full directory path.
+  assert.match(frames.at(-1)!, /外部/);
+  assert.match(frames.at(-1)!, /D:\/ext/);
 
   // Same path and workspace timestamp. Only the reply URL changes.
   host.__ANTIGRAVITY_SIDECAR_SEARCH__ = "?auto_open=false&batchId=recent-batch";

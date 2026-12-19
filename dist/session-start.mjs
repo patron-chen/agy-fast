@@ -3,7 +3,7 @@
 
 // src/session-start.ts
 import { promises as fs6 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -2196,9 +2196,61 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 
 // src/utils/review-store.ts
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs4 } from "node:fs";
+import { existsSync, promises as fs4, readdirSync } from "node:fs";
+import os6 from "node:os";
+import path6 from "node:path";
+
+// src/utils/mcp-cwd.ts
 import os5 from "node:os";
 import path5 from "node:path";
+function isExplicitAbsolutePath(trimmed, platform = process.platform) {
+  if (!trimmed) return false;
+  if (platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/]+\\[^\\/]+/.test(trimmed);
+  }
+  return path5.posix.isAbsolute(trimmed);
+}
+function isSameDir(a, b, platform = process.platform) {
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function isSameOrWithinDir(targetPath, containerDir, platform = process.platform) {
+  const pathMod = platform === "win32" ? path5.win32 : path5.posix;
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  const normTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
+  const normContainer = caseInsensitive ? containerDir.toLowerCase() : containerDir;
+  const rel = pathMod.relative(normContainer, normTarget);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
+}
+function detectNonWorkspaceCwd(env, currentCwd, platform = process.platform) {
+  const pathMod = platform === "win32" ? path5.win32 : path5.posix;
+  const canonCwd = platform === process.platform ? canonicalizeDirSync(currentCwd) : pathMod.resolve(currentCwd);
+  if (pathMod.parse(canonCwd).root === canonCwd) {
+    return { dir: canonCwd, place: "the filesystem root" };
+  }
+  const driveHome = platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
+  const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isExplicitAbsolutePath(h, platform));
+  if (homes.length === 0 && env === process.env && platform === process.platform) {
+    try {
+      const osHome = os5.homedir();
+      if (isExplicitAbsolutePath(osHome, platform)) homes.push(osHome);
+    } catch {
+    }
+  }
+  for (const home of homes) {
+    const canonHome = platform === process.platform ? canonicalizeDirSync(home) : pathMod.resolve(home);
+    if (!home || pathMod.parse(canonHome).root === canonHome) continue;
+    if (isSameDir(canonCwd, canonHome, platform)) {
+      return { dir: canonCwd, place: "the home directory" };
+    }
+    if (isSameOrWithinDir(canonHome, canonCwd, platform)) {
+      return { dir: canonCwd, place: "an ancestor of the home directory" };
+    }
+  }
+  return null;
+}
+
+// src/utils/review-store.ts
 var workspaceLocks = /* @__PURE__ */ new Map();
 function withWorkspaceLock(key, fn) {
   const prev = workspaceLocks.get(key) ?? Promise.resolve();
@@ -2221,13 +2273,13 @@ function withWorkspaceLock(key, fn) {
 function resolveReviewStoreRoot(env = process.env) {
   const explicit = env.AGY_FAST_REVIEW_DIR?.trim();
   if (explicit) {
-    return path5.resolve(explicit);
+    return path6.resolve(explicit);
   }
   const cacheDir = env.AGY_FAST_CACHE_DIR?.trim();
   if (cacheDir) {
-    return path5.join(path5.resolve(cacheDir), "review-store");
+    return path6.join(path6.resolve(cacheDir), "review-store");
   }
-  return path5.join(os5.homedir(), ".gemini", "cache", "agy-fast", "review-store");
+  return path6.join(os6.homedir(), ".gemini", "cache", "agy-fast", "review-store");
 }
 function computeWorkspaceId(workspacePath) {
   const canonical = canonicalizeDirSync(workspacePath);
@@ -2235,7 +2287,7 @@ function computeWorkspaceId(workspacePath) {
   return createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16);
 }
 function activeConversationsPath(storeRoot) {
-  return path5.join(storeRoot, "active-conversations.json");
+  return path6.join(storeRoot, "active-conversations.json");
 }
 function formatConversationTitle(conversationId, userInput, fallbackSummary) {
   const cleaned = (userInput ?? "").replace(/\s+/g, " ").trim();
@@ -2270,43 +2322,80 @@ async function recordActiveConversationContext(options) {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
   const now = Date.now();
-  const candidates = /* @__PURE__ */ new Set();
-  if (options.cwd?.trim()) {
-    candidates.add(canonicalizeDirSync(options.cwd.trim()));
+  const explicitRaw = [];
+  if (options.primaryWorkspace?.trim()) {
+    explicitRaw.push(options.primaryWorkspace.trim());
   }
   for (const wp of options.workspacePaths ?? []) {
     if (typeof wp === "string" && wp.trim()) {
-      candidates.add(canonicalizeDirSync(wp.trim()));
+      explicitRaw.push(wp.trim());
     }
   }
+  const allRaw = [...explicitRaw];
+  if (options.cwd?.trim()) {
+    allRaw.push(options.cwd.trim());
+  }
+  const canonicalizeValid = (list) => {
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of list) {
+      if (!path6.isAbsolute(item)) continue;
+      const canon = canonicalizeDirSync(item);
+      const key = normalizePathForCmp(canon);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(canon);
+    }
+    const nonHome = out.filter((p) => detectNonWorkspaceCwd(env, p) === null);
+    return nonHome.length > 0 ? nonHome : out;
+  };
+  const explicitRoots = canonicalizeValid(explicitRaw);
+  const allCandidates = canonicalizeValid(allRaw);
   await withWorkspaceLock("__active_conversations__", async () => {
     const data = await readActiveConversationFile(storeRoot);
+    data.byConversation = data.byConversation ?? {};
     const prevLatest = data.latest;
+    const prevConv = data.byConversation[conversationId];
     const resolveTitleFor = (prev) => {
       if (prev && prev.conversationId === conversationId && prev.title && !prev.title.startsWith("\u5BF9\u8BDD ")) {
         return prev.title;
       }
       return formatConversationTitle(conversationId, options.lastUserInput);
     };
-    const primaryWs = [...candidates][0];
+    const existingValidRoots = Object.values(data.byWorkspace).map((e) => e.workspacePath).filter((p) => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+    let primaryWs;
+    if (prevConv?.workspacePath && isValidProjectRoot(prevConv.workspacePath, env)) {
+      const prevCanon = canonicalizeDirSync(prevConv.workspacePath);
+      const promoted = findShallowestStrictAncestor(prevCanon, explicitRoots, env);
+      primaryWs = promoted ?? prevCanon;
+    } else {
+      const picked = explicitRoots[0] ?? allCandidates[0];
+      if (picked) {
+        const promoted = isValidProjectRoot(picked, env) ? findShallowestStrictAncestor(picked, existingValidRoots, env) : null;
+        primaryWs = promoted ?? picked;
+      }
+    }
     const latestEntry = {
       conversationId,
-      title: resolveTitleFor(prevLatest),
-      ...options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {},
+      title: resolveTitleFor(prevConv ?? prevLatest),
+      ...options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : prevConv?.lastUserInput ? { lastUserInput: prevConv.lastUserInput } : {},
       ...primaryWs ? { workspacePath: primaryWs } : {},
       updatedAt: now
     };
     data.latest = latestEntry;
-    for (const wsPath of candidates) {
-      const wsId = computeWorkspaceId(wsPath);
+    data.byConversation[conversationId] = latestEntry;
+    if (primaryWs) {
+      const wsId = computeWorkspaceId(primaryWs);
       const prev = data.byWorkspace[wsId];
       data.byWorkspace[wsId] = {
-        conversationId,
-        title: resolveTitleFor(prev),
-        ...options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {},
-        workspacePath: wsPath,
-        updatedAt: now
+        ...latestEntry,
+        title: resolveTitleFor(prev ?? prevConv)
       };
+      for (const [k, v] of Object.entries(data.byWorkspace)) {
+        if (k !== wsId && v.workspacePath && isStrictSubdir(v.workspacePath, primaryWs)) {
+          delete data.byWorkspace[k];
+        }
+      }
     }
     const cutoff = now - 7 * 24 * 60 * 60 * 1e3;
     for (const [k, v] of Object.entries(data.byWorkspace)) {
@@ -2314,11 +2403,16 @@ async function recordActiveConversationContext(options) {
         delete data.byWorkspace[k];
       }
     }
+    for (const [k, v] of Object.entries(data.byConversation)) {
+      if (v.updatedAt < cutoff) {
+        delete data.byConversation[k];
+      }
+    }
     await atomicWriteFile(activeConversationsPath(storeRoot), JSON.stringify(data, null, 2));
   });
 }
 async function atomicWriteFile(filePath, data, mode) {
-  const dir = path5.dirname(filePath);
+  const dir = path6.dirname(filePath);
   await fs4.mkdir(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
@@ -2329,7 +2423,19 @@ async function atomicWriteFile(filePath, data, mode) {
       } catch {
       }
     }
-    await fs4.rename(tmpPath, filePath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs4.rename(tmpPath, filePath);
+        break;
+      } catch (err) {
+        const code = err.code;
+        const retryable = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+        if (!retryable || attempt >= 5) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+      }
+    }
   } catch (err) {
     try {
       await fs4.unlink(tmpPath);
@@ -2338,13 +2444,44 @@ async function atomicWriteFile(filePath, data, mode) {
     throw err;
   }
 }
+function normalizePathForCmp(p) {
+  return process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p;
+}
+function isStrictSubdir(candidate, ancestor) {
+  const canonCand = canonicalizeDirSync(candidate);
+  const canonAnc = canonicalizeDirSync(ancestor);
+  if (normalizePathForCmp(canonCand) === normalizePathForCmp(canonAnc)) {
+    return false;
+  }
+  return isSameOrSubdir(canonCand, canonAnc);
+}
+function isValidProjectRoot(dirPath, env) {
+  if (!dirPath || !path6.isAbsolute(dirPath)) {
+    return false;
+  }
+  const canon = canonicalizeDirSync(dirPath);
+  return detectNonWorkspaceCwd(env, canon) === null;
+}
+function findShallowestStrictAncestor(targetDir, candidates, env) {
+  const canonTarget = canonicalizeDirSync(targetDir);
+  let best = null;
+  for (const cand of candidates) {
+    if (!isValidProjectRoot(cand, env)) continue;
+    const canonCand = canonicalizeDirSync(cand);
+    if (!isStrictSubdir(canonTarget, canonCand)) continue;
+    if (!best || canonCand.length < best.length) {
+      best = canonCand;
+    }
+  }
+  return best;
+}
 
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
 import { promises as fs5, realpathSync } from "node:fs";
-import os6 from "node:os";
-import path6 from "node:path";
+import os7 from "node:os";
+import path7 from "node:path";
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -2356,19 +2493,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os6.homedir();
+    return os7.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os7.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path6.resolve(targetPath);
+  const resolved = path7.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path7.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -2376,24 +2513,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path6.dirname(cur);
+      const parent = path7.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path6.basename(cur));
+      tail.push(path7.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path6.resolve(canonical);
+  const normalized = path7.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path7.resolve(custom) : path7.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path6.join(
+    const defaultGlobalPluginDir = path7.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -2404,14 +2541,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path6.join(cacheDir, "installs", installKey);
+      stateDir = path7.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path6.join(stateDir, "update-state.json"),
-    configFile: path6.join(cacheDir, "config.json"),
-    lockFile: path6.join(stateDir, "update.lock")
+    stateFile: path7.join(stateDir, "update-state.json"),
+    configFile: path7.join(cacheDir, "config.json"),
+    lockFile: path7.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -2467,7 +2604,7 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs5.mkdir(path6.dirname(filePath), { recursive: true });
+  await fs5.mkdir(path7.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
   await fs5.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
@@ -2539,7 +2676,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path6.join(pluginDir, "plugin.json")
+    path7.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2566,7 +2703,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path7.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2605,7 +2742,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2727,8 +2864,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path7.resolve(
-      path7.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path8.resolve(
+      path8.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2744,15 +2881,19 @@ async function main() {
       const convId = (typeof payload.conversationId === "string" ? payload.conversationId : "") || (typeof payload.conversation_id === "string" ? payload.conversation_id : "");
       if (convId.trim()) {
         const lastInput = (typeof payload.lastUserInput === "string" ? payload.lastUserInput : "") || (typeof payload.last_user_input === "string" ? payload.last_user_input : "");
-        const wsList = [
-          workspaceDir,
+        const explicitWsList = [
           ...Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
-          ...Array.isArray(payload.workspace_paths) ? payload.workspace_paths : []
+          ...Array.isArray(payload.workspace_paths) ? payload.workspace_paths : [],
+          ...Array.isArray(payload.workspaceRoots) ? payload.workspaceRoots : [],
+          ...Array.isArray(payload.workspace_roots) ? payload.workspace_roots : []
         ].filter((p) => typeof p === "string" && p.trim().length > 0);
+        const primaryWorkspace = explicitWsList[0] ?? workspaceDir;
+        const wsList = explicitWsList.length > 0 ? explicitWsList : [workspaceDir];
         await recordActiveConversationContext({
           conversationId: convId.trim(),
           ...lastInput.trim() ? { lastUserInput: lastInput.trim() } : {},
           cwd: workspaceDir,
+          primaryWorkspace,
           workspacePaths: wsList,
           env: process.env
         }).catch(() => {
@@ -2786,7 +2927,7 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
+          const updaterPath = path8.join(pluginDir, "dist", "updater.mjs");
           const hasUpdater = await fs6.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(

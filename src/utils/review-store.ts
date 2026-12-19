@@ -1,14 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isLikelyBinary, toPosixPath } from "./fs-utils.js";
-import { groupLegacyBatches, readTurnTimeline } from "./review-turns.js";
-import { canonicalizeDirSync } from "./session-workspace.js";
+import { detectNonWorkspaceCwd } from "./mcp-cwd.js";
+import { groupLegacyBatches, legacyTurnStarts, readTurnTimeline } from "./review-turns.js";
+import { canonicalizeDirSync, isSameOrSubdir } from "./session-workspace.js";
 
 const DEFAULT_MAX_STORE_MB = 100;
-const MAX_BATCHES_PER_WORKSPACE = 80;
+const MAX_BATCHES_PER_WORKSPACE = 200;
 const MAX_DIFF_LINES_FOR_MYERS = 16_000;
 const MAX_MYERS_EDIT_DISTANCE = 4_000;
 
@@ -75,6 +76,7 @@ interface ActiveConversationFile
 {
   version: 1;
   byWorkspace: Record<string, ActiveConversationEntry>;
+  byConversation?: Record<string, ActiveConversationEntry>;
   latest?: ActiveConversationEntry;
 }
 
@@ -149,6 +151,7 @@ export interface FileDiffResult
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   deletedOnDisk: boolean;
   externallyModified: boolean;
   isBinary: boolean;
@@ -181,6 +184,7 @@ export interface WorkspaceFileSummary
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   source: MergedEditSource;
   externallyModified: boolean;
   deletedOnDisk: boolean;
@@ -198,6 +202,7 @@ export interface ConversationFileSummary
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   source: MergedEditSource;
   externallyModified: boolean;
   deletedOnDisk: boolean;
@@ -411,14 +416,15 @@ async function readActiveConversationFile(storeRoot: string): Promise<ActiveConv
 }
 
 /**
- * Persists the currently active conversationId for one or more workspace roots.
- * Called by SessionStart and PostToolUse hooks so apply_edits can group batches by conversation.
+ * Persists the currently active conversationId anchored to its primary project root.
+ * Never downgrades an already-anchored session to a subdirectory or unrelated external path.
  */
 export async function recordActiveConversationContext(options: {
   conversationId: string;
   lastUserInput?: string;
   cwd?: string;
   workspacePaths?: string[];
+  primaryWorkspace?: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<void>
 {
@@ -430,23 +436,50 @@ export async function recordActiveConversationContext(options: {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
   const now = Date.now();
-  const candidates = new Set<string>();
-  if (options.cwd?.trim())
+  const explicitRaw: string[] = [];
+  if (options.primaryWorkspace?.trim())
   {
-    candidates.add(canonicalizeDirSync(options.cwd.trim()));
+    explicitRaw.push(options.primaryWorkspace.trim());
   }
   for (const wp of options.workspacePaths ?? [])
   {
     if (typeof wp === "string" && wp.trim())
     {
-      candidates.add(canonicalizeDirSync(wp.trim()));
+      explicitRaw.push(wp.trim());
     }
   }
+  const allRaw = [...explicitRaw];
+  if (options.cwd?.trim())
+  {
+    allRaw.push(options.cwd.trim());
+  }
+
+  const canonicalizeValid = (list: string[]): string[] =>
+  {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of list)
+    {
+      if (!path.isAbsolute(item)) continue;
+      const canon = canonicalizeDirSync(item);
+      const key = normalizePathForCmp(canon);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(canon);
+    }
+    const nonHome = out.filter((p) => detectNonWorkspaceCwd(env, p) === null);
+    return nonHome.length > 0 ? nonHome : out;
+  };
+
+  const explicitRoots = canonicalizeValid(explicitRaw);
+  const allCandidates = canonicalizeValid(allRaw);
 
   await withWorkspaceLock("__active_conversations__", async () =>
   {
     const data = await readActiveConversationFile(storeRoot);
+    data.byConversation = data.byConversation ?? {};
     const prevLatest = data.latest;
+    const prevConv = data.byConversation[conversationId];
 
     // Preserve the initial title of the conversation once established.
     const resolveTitleFor = (prev?: ActiveConversationEntry): string =>
@@ -458,27 +491,61 @@ export async function recordActiveConversationContext(options: {
       return formatConversationTitle(conversationId, options.lastUserInput);
     };
 
-    const primaryWs = [...candidates][0];
+    const existingValidRoots = Object.values(data.byWorkspace)
+      .map((e) => e.workspacePath)
+      .filter((p): p is string => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+
+    let primaryWs: string | undefined;
+    if (prevConv?.workspacePath && isValidProjectRoot(prevConv.workspacePath, env))
+    {
+      // Keep the session's anchored root; only promote if a strictly shallower explicit root appears.
+      const prevCanon = canonicalizeDirSync(prevConv.workspacePath);
+      const promoted = findShallowestStrictAncestor(prevCanon, explicitRoots, env);
+      primaryWs = promoted ?? prevCanon;
+    }
+    else
+    {
+      const picked = explicitRoots[0] ?? allCandidates[0];
+      if (picked)
+      {
+        const promoted = isValidProjectRoot(picked, env)
+          ? findShallowestStrictAncestor(picked, existingValidRoots, env)
+          : null;
+        primaryWs = promoted ?? picked;
+      }
+    }
+
     const latestEntry: ActiveConversationEntry = {
       conversationId,
-      title: resolveTitleFor(prevLatest),
-      ...(options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {}),
+      title: resolveTitleFor(prevConv ?? prevLatest),
+      ...(options.lastUserInput?.trim()
+        ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) }
+        : prevConv?.lastUserInput
+          ? { lastUserInput: prevConv.lastUserInput }
+          : {}),
       ...(primaryWs ? { workspacePath: primaryWs } : {}),
       updatedAt: now,
     };
     data.latest = latestEntry;
+    data.byConversation[conversationId] = latestEntry;
 
-    for (const wsPath of candidates)
+    if (primaryWs)
     {
-      const wsId = computeWorkspaceId(wsPath);
+      const wsId = computeWorkspaceId(primaryWs);
       const prev = data.byWorkspace[wsId];
       data.byWorkspace[wsId] = {
-        conversationId,
-        title: resolveTitleFor(prev),
-        ...(options.lastUserInput?.trim() ? { lastUserInput: options.lastUserInput.trim().slice(0, 240) } : {}),
-        workspacePath: wsPath,
-        updatedAt: now,
+        ...latestEntry,
+        title: resolveTitleFor(prev ?? prevConv),
       };
+
+      // Remove stale byWorkspace entries that are strict subdirectories of primaryWs.
+      for (const [k, v] of Object.entries(data.byWorkspace))
+      {
+        if (k !== wsId && v.workspacePath && isStrictSubdir(v.workspacePath, primaryWs))
+        {
+          delete data.byWorkspace[k];
+        }
+      }
     }
 
     // Prune stale entries older than 7 days.
@@ -488,6 +555,13 @@ export async function recordActiveConversationContext(options: {
       if (v.updatedAt < cutoff)
       {
         delete data.byWorkspace[k];
+      }
+    }
+    for (const [k, v] of Object.entries(data.byConversation))
+    {
+      if (v.updatedAt < cutoff)
+      {
+        delete data.byConversation[k];
       }
     }
 
@@ -525,6 +599,155 @@ async function resolveActiveConversation(
     conversationId: "default",
     conversationTitle: formatConversationTitle("default", undefined, fallbackSummary),
   };
+}
+
+async function findExistingAncestorWorkspaceRoot(
+  storeRoot: string,
+  targetDir: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null>
+{
+  const wsParent = path.join(storeRoot, "workspaces");
+  let ids: string[];
+  try
+  {
+    ids = await fs.readdir(wsParent);
+  }
+  catch
+  {
+    return null;
+  }
+  const candidates: Array<{ workspacePath: string; updatedAt: number }> = [];
+  for (const id of ids)
+  {
+    const st = await readWorkspaceState(storeRoot, id);
+    if (st && st.workspacePath)
+    {
+      candidates.push({ workspacePath: st.workspacePath, updatedAt: st.updatedAt });
+    }
+  }
+  return findShallowestAncestor(targetDir, candidates, env)?.workspacePath ?? null;
+}
+
+async function resolveTargetWorkspaceAndConversation(options: {
+  storeRoot: string;
+  baseWorkspacePath: string;
+  conversationId?: string;
+  conversationTitle?: string;
+  userPrompt?: string;
+  defaultWorkspaceRoot?: string;
+  summary: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<{
+  workspacePath: string;
+  conversationId: string;
+  conversationTitle: string;
+  userPrompt?: string;
+}>
+{
+  const { storeRoot, env } = options;
+  const canonicalBase = canonicalizeDirSync(options.baseWorkspacePath);
+  const data = await readActiveConversationFile(storeRoot);
+  const byWsEntries = Object.values(data.byWorkspace ?? {})
+    .filter((e): e is ActiveConversationEntry & { workspacePath: string } => Boolean(e.workspacePath));
+  const byConvEntries = Object.values(data.byConversation ?? {})
+    .filter((e): e is ActiveConversationEntry & { workspacePath: string } => Boolean(e.workspacePath));
+  const allActiveEntries = [...byConvEntries, ...byWsEntries];
+
+  if (options.conversationId?.trim())
+  {
+    const cid = options.conversationId.trim();
+    const anchored = data.byConversation?.[cid]?.workspacePath;
+    let targetWs = canonicalBase;
+    if (anchored && isValidProjectRoot(anchored, env))
+    {
+      const canonAnchored = canonicalizeDirSync(anchored);
+      targetWs = isStrictSubdir(canonAnchored, canonicalBase) && isValidProjectRoot(canonicalBase, env)
+        ? canonicalBase
+        : canonAnchored;
+    }
+    else
+    {
+      const anc = findShallowestAncestor(canonicalBase, byWsEntries, env);
+      if (anc)
+      {
+        targetWs = anc.workspacePath;
+      }
+    }
+    return {
+      workspacePath: targetWs,
+      conversationId: cid,
+      conversationTitle:
+        options.conversationTitle?.trim() ||
+        formatConversationTitle(cid, options.userPrompt, options.summary),
+      ...(options.userPrompt?.trim() ? { userPrompt: options.userPrompt.trim() } : {}),
+    };
+  }
+
+  // 1) Shallowest active ancestor root containing canonicalBase (subdirectory of an active project).
+  const activeAnc = findShallowestAncestor(canonicalBase, allActiveEntries, env);
+  if (activeAnc)
+  {
+    const matchingEntry = allActiveEntries
+      .filter((e) => normalizePathForCmp(canonicalizeDirSync(e.workspacePath)) === normalizePathForCmp(activeAnc.workspacePath))
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (matchingEntry && matchingEntry.conversationId)
+    {
+      return {
+        workspacePath: activeAnc.workspacePath,
+        conversationId: matchingEntry.conversationId,
+        conversationTitle:
+          matchingEntry.title || formatConversationTitle(matchingEntry.conversationId, matchingEntry.lastUserInput, options.summary),
+        ...(matchingEntry.lastUserInput ? { userPrompt: matchingEntry.lastUserInput } : {}),
+      };
+    }
+    const wsId = computeWorkspaceId(activeAnc.workspacePath);
+    const conv = await resolveActiveConversation(storeRoot, wsId, options.summary);
+    return { workspacePath: activeAnc.workspacePath, ...conv };
+  }
+
+  // 2) Active session within the last 5 minutes: keep external edits inside the same main project.
+  const now = Date.now();
+  if (
+    data.latest &&
+    data.latest.conversationId &&
+    data.latest.workspacePath &&
+    isValidProjectRoot(data.latest.workspacePath, env) &&
+    now - data.latest.updatedAt <= 5 * 60 * 1000
+  )
+  {
+    return {
+      workspacePath: canonicalizeDirSync(data.latest.workspacePath),
+      conversationId: data.latest.conversationId,
+      conversationTitle:
+        data.latest.title || formatConversationTitle(data.latest.conversationId, data.latest.lastUserInput, options.summary),
+      ...(data.latest.lastUserInput ? { userPrompt: data.latest.lastUserInput } : {}),
+    };
+  }
+
+  // 3) MCP default workspace root when it is an ancestor of canonicalBase.
+  if (options.defaultWorkspaceRoot?.trim() && isValidProjectRoot(options.defaultWorkspaceRoot, env))
+  {
+    const canonDefault = canonicalizeDirSync(options.defaultWorkspaceRoot);
+    if (isSameOrSubdir(canonicalBase, canonDefault))
+    {
+      const conv = await resolveActiveConversation(storeRoot, computeWorkspaceId(canonDefault), options.summary);
+      return { workspacePath: canonDefault, ...conv };
+    }
+  }
+
+  // 4) Existing tracked workspace state that is an ancestor of canonicalBase.
+  const trackedAnc = await findExistingAncestorWorkspaceRoot(storeRoot, canonicalBase, env);
+  if (trackedAnc)
+  {
+    const conv = await resolveActiveConversation(storeRoot, computeWorkspaceId(trackedAnc), options.summary);
+    return { workspacePath: trackedAnc, ...conv };
+  }
+
+  // 5) Fallback heuristic: outermost .uproject or .git (never climbing into $HOME / root).
+  const fallbackWs = inferFallbackProjectRoot(canonicalBase, env);
+  const conv = await resolveActiveConversation(storeRoot, computeWorkspaceId(fallbackWs), options.summary);
+  return { workspacePath: fallbackWs, ...conv };
 }
 
 // The first batch identifies the turn even when prompts repeat or the host
@@ -575,9 +798,146 @@ export async function finishReviewTurn(
   }
 }
 
+async function copyBlobBetweenWorkspaces(
+  storeRoot: string,
+  fromWsId: string,
+  toWsId: string,
+  hash: string | null,
+): Promise<void>
+{
+  if (!hash || fromWsId === toWsId)
+  {
+    return;
+  }
+  const dest = blobFilePath(storeRoot, toWsId, hash);
+  try
+  {
+    await fs.access(dest);
+    return;
+  }
+  catch
+  {
+    // Copy below if missing.
+  }
+  const buf = await readBlob(storeRoot, fromWsId, hash);
+  if (buf !== null)
+  {
+    await atomicWriteFile(dest, buf);
+  }
+}
+
+async function withDualWorkspaceLocks<T>(idA: string, idB: string, fn: () => Promise<T>): Promise<T>
+{
+  if (idA === idB)
+  {
+    return withWorkspaceLock(idA, fn);
+  }
+  const [first, second] = [idA, idB].sort();
+  return withWorkspaceLock(first!, () => withWorkspaceLock(second!, fn));
+}
+
+async function removeEmptyWorkspaceDir(storeRoot: string, workspaceId: string): Promise<void>
+{
+  const wsDir = workspaceDirPath(storeRoot, workspaceId);
+  const blobsDir = workspaceBlobsDir(storeRoot, workspaceId);
+  try
+  {
+    const blobFiles = await fs.readdir(blobsDir);
+    for (const name of blobFiles)
+    {
+      await fs.unlink(path.join(blobsDir, name)).catch(() => {});
+    }
+    await fs.rmdir(blobsDir).catch(() => {});
+  }
+  catch
+  {
+    // Ignore missing blobs dir.
+  }
+  await fs.unlink(workspaceStatePath(storeRoot, workspaceId)).catch(() => {});
+  await fs.rmdir(wsDir).catch(() => {});
+}
+
+function mergeTrackedFileIntoState(
+  targetState: WorkspaceReviewState,
+  relPath: string,
+  absPath: string,
+  incoming: TrackedFileState,
+): void
+{
+  const existing = targetState.files[relPath];
+  if (!existing)
+  {
+    targetState.files[relPath] = {
+      ...incoming,
+      relPath,
+      absPath,
+      batchIds: [...incoming.batchIds],
+    };
+    return;
+  }
+  const keepIncomingBaseline = incoming.firstTouchedAt < existing.firstTouchedAt;
+  const keepIncomingLatest = incoming.lastTouchedAt >= existing.lastTouchedAt;
+  const mergedBatchIds = new Set([...existing.batchIds, ...incoming.batchIds]);
+  const status =
+    existing.status === "pending" || incoming.status === "pending"
+      ? "pending"
+      : keepIncomingLatest
+        ? incoming.status
+        : existing.status;
+  const reviewed =
+    status === "pending"
+      ? existing.reviewed && incoming.reviewed
+      : true;
+
+  targetState.files[relPath] = {
+    relPath,
+    absPath: keepIncomingLatest ? absPath : existing.absPath,
+    status,
+    reviewed,
+    created: keepIncomingBaseline ? incoming.created : existing.created,
+    baselineExisted: keepIncomingBaseline ? incoming.baselineExisted : existing.baselineExisted,
+    baselineBlob: keepIncomingBaseline ? incoming.baselineBlob : existing.baselineBlob,
+    baselineMode: keepIncomingBaseline ? incoming.baselineMode : existing.baselineMode,
+    lastAfterBlob: keepIncomingLatest ? incoming.lastAfterBlob : existing.lastAfterBlob,
+    firstTouchedAt: Math.min(existing.firstTouchedAt, incoming.firstTouchedAt),
+    lastTouchedAt: Math.max(existing.lastTouchedAt, incoming.lastTouchedAt),
+    editCount: existing.editCount + incoming.editCount,
+    batchIds: [...mergedBatchIds],
+  };
+}
+
+function matchBatchByTargets(
+  state: WorkspaceReviewState,
+  now: number,
+  absTargets: Set<string>,
+  relTargets: Set<string>,
+): BatchRecord | undefined
+{
+  for (let i = state.batches.length - 1; i >= 0; i--)
+  {
+    const b = state.batches[i]!;
+    if (now - b.timestamp > 30_000) break;
+    if (b.conversationBound) continue;
+    if (absTargets.size === 0 && relTargets.size === 0)
+    {
+      return b;
+    }
+    const overlap = b.files.some((f) =>
+      absTargets.has(normalizePathForCmp(canonicalizeFilePathSync(f.absPath))) ||
+      relTargets.has(toPosixPath(f.relPath).toLowerCase()),
+    );
+    if (overlap)
+    {
+      return b;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Authoritatively binds the most recent matching batch in a workspace to the
- * conversationId reported by Antigravity's PostToolUse hook.
+ * Authoritatively binds the most recent matching batch (including relocating across
+ * workspaces when an edit landed in a temporary/child root before PostToolUse fired)
+ * to the conversationId reported by Antigravity's PostToolUse hook.
  */
 export async function bindLatestBatchToConversation(options: {
   workspacePath: string;
@@ -590,74 +950,59 @@ export async function bindLatestBatchToConversation(options: {
 {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
-  const workspacePath = canonicalizeDirSync(options.workspacePath);
-  const workspaceId = computeWorkspaceId(workspacePath);
   const conversationId = options.conversationId.trim();
   if (!conversationId)
   {
     return { ok: false };
   }
 
+  const incomingWs = canonicalizeDirSync(options.workspacePath);
+  const activeBefore = await readActiveConversationFile(storeRoot);
+  const anchoredWs = activeBefore.byConversation?.[conversationId]?.workspacePath;
+  let targetWorkspacePath = incomingWs;
+  if (anchoredWs && isValidProjectRoot(anchoredWs, env))
+  {
+    const canonAnchored = canonicalizeDirSync(anchoredWs);
+    targetWorkspacePath = isStrictSubdir(canonAnchored, incomingWs) && isValidProjectRoot(incomingWs, env)
+      ? incomingWs
+      : canonAnchored;
+  }
+
   await recordActiveConversationContext({
     conversationId,
     lastUserInput: options.lastUserInput,
-    cwd: workspacePath,
+    cwd: targetWorkspacePath,
+    primaryWorkspace: targetWorkspacePath,
     env,
   });
 
-  const normalizedTargets = new Set(
-    (options.targetPaths ?? []).map((p) =>
-    {
-      const rel = path.isAbsolute(p) ? path.relative(workspacePath, p) : p;
-      return toPosixPath(rel).toLowerCase();
-    }),
-  );
-
-  return withWorkspaceLock(workspaceId, async () =>
+  const targetWorkspaceId = computeWorkspaceId(targetWorkspacePath);
+  const absTargets = new Set<string>();
+  const relTargets = new Set<string>();
+  for (const p of options.targetPaths ?? [])
   {
-    const state = await readWorkspaceState(storeRoot, workspaceId);
-    if (!state || state.batches.length === 0)
+    if (!p || !p.trim()) continue;
+    const trimmed = p.trim();
+    if (path.isAbsolute(trimmed))
     {
-      return { ok: false };
+      const canonAbs = canonicalizeFilePathSync(trimmed);
+      absTargets.add(normalizePathForCmp(canonAbs));
+      const { relPath } = computeTrackedRelPath(targetWorkspacePath, canonAbs);
+      relTargets.add(relPath.toLowerCase());
+      const { relPath: incomingRel } = computeTrackedRelPath(incomingWs, canonAbs);
+      relTargets.add(incomingRel.toLowerCase());
     }
-
-    const now = Date.now();
-    // Idempotency guard: if this exact hookCallId already bound a batch, do not steal an earlier batch.
-    if (options.hookCallId)
+    else
     {
-      const alreadyBound = state.batches.find((b) => b.hookCallId === options.hookCallId);
-      if (alreadyBound)
-      {
-        return { ok: true, batchId: alreadyBound.batchId };
-      }
+      const relPosix = toPosixPath(trimmed).toLowerCase();
+      relTargets.add(relPosix);
+      absTargets.add(normalizePathForCmp(canonicalizeFilePathSync(path.resolve(incomingWs, trimmed))));
+      absTargets.add(normalizePathForCmp(canonicalizeFilePathSync(path.resolve(targetWorkspacePath, trimmed))));
     }
+  }
 
-    // Look backwards across very recent batches (within 30s) to find the batch just committed.
-    let matchedBatch: BatchRecord | undefined;
-    for (let i = state.batches.length - 1; i >= 0; i--)
-    {
-      const b = state.batches[i]!;
-      if (now - b.timestamp > 30_000) break;
-      if (b.conversationBound) continue;
-      if (normalizedTargets.size === 0)
-      {
-        matchedBatch = b;
-        break;
-      }
-      const overlap = b.files.some((f) => normalizedTargets.has(f.relPath.toLowerCase()));
-      if (overlap)
-      {
-        matchedBatch = b;
-        break;
-      }
-    }
-
-    if (!matchedBatch)
-    {
-      return { ok: false };
-    }
-
-    // Reuse existing title for this conversationId if already established in this workspace.
+  const bindInState = (state: WorkspaceReviewState, matchedBatch: BatchRecord): void =>
+  {
     const existingConvBatch = state.batches.find(
       (b) => b.conversationId === conversationId && b.conversationTitle && !b.conversationTitle.startsWith("对话 "),
     );
@@ -675,10 +1020,150 @@ export async function bindLatestBatchToConversation(options: {
       matchedBatch.hookCallId = options.hookCallId;
     }
     matchedBatch.userPrompt = options.lastUserInput?.trim().slice(0, 240) || undefined;
+  };
 
+  const now = Date.now();
+  const inPrimary = await withWorkspaceLock(targetWorkspaceId, async () =>
+  {
+    const state = await readWorkspaceState(storeRoot, targetWorkspaceId);
+    if (!state || state.batches.length === 0)
+    {
+      return null;
+    }
+    if (options.hookCallId)
+    {
+      const alreadyBound = state.batches.find((b) => b.hookCallId === options.hookCallId);
+      if (alreadyBound)
+      {
+        return { ok: true, batchId: alreadyBound.batchId };
+      }
+    }
+    const matchedBatch = matchBatchByTargets(state, now, absTargets, relTargets);
+    if (!matchedBatch)
+    {
+      return null;
+    }
+    bindInState(state, matchedBatch);
     await writeWorkspaceState(storeRoot, state);
     return { ok: true, batchId: matchedBatch.batchId };
   });
+
+  if (inPrimary)
+  {
+    return inPrimary;
+  }
+
+  // Fallback: scan other workspaces in case the batch was written before PostToolUse
+  // anchored it to targetWorkspacePath (e.g., concurrent sessions editing an external file).
+  const wsParent = path.join(storeRoot, "workspaces");
+  const allIds = await fs.readdir(wsParent).catch(() => [] as string[]);
+  for (const sourceWorkspaceId of allIds)
+  {
+    if (sourceWorkspaceId === targetWorkspaceId) continue;
+    const probe = await readWorkspaceState(storeRoot, sourceWorkspaceId);
+    if (!probe || probe.batches.length === 0) continue;
+
+    if (options.hookCallId)
+    {
+      const alreadyBound = probe.batches.find((b) => b.hookCallId === options.hookCallId);
+      if (alreadyBound)
+      {
+        return { ok: true, batchId: alreadyBound.batchId };
+      }
+    }
+
+    const candidate = matchBatchByTargets(probe, now, absTargets, relTargets);
+    if (!candidate) continue;
+
+    const relocated = await withDualWorkspaceLocks(sourceWorkspaceId, targetWorkspaceId, async () =>
+    {
+      const sourceState = await readWorkspaceState(storeRoot, sourceWorkspaceId);
+      if (!sourceState) return null;
+      if (options.hookCallId)
+      {
+        const already = sourceState.batches.find((b) => b.hookCallId === options.hookCallId);
+        if (already) return { ok: true, batchId: already.batchId };
+      }
+      const batchIdx = sourceState.batches.findIndex((b) => b.batchId === candidate.batchId);
+      if (batchIdx < 0) return null;
+      const batch = sourceState.batches[batchIdx]!;
+      if (batch.conversationBound) return null;
+
+      const existingTarget = await readWorkspaceState(storeRoot, targetWorkspaceId);
+      const targetState: WorkspaceReviewState = existingTarget ?? {
+        version: 1,
+        workspaceId: targetWorkspaceId,
+        workspacePath: targetWorkspacePath,
+        updatedAt: now,
+        files: {},
+        batches: [],
+        comments: [],
+      };
+      targetState.workspacePath = targetWorkspacePath;
+
+      const movedFiles: BatchFileEntry[] = [];
+      for (const bf of batch.files)
+      {
+        await copyBlobBetweenWorkspaces(storeRoot, sourceWorkspaceId, targetWorkspaceId, bf.beforeBlob);
+        await copyBlobBetweenWorkspaces(storeRoot, sourceWorkspaceId, targetWorkspaceId, bf.afterBlob);
+        const { relPath: newRel } = computeTrackedRelPath(targetWorkspacePath, bf.absPath);
+        movedFiles.push({ ...bf, relPath: newRel });
+
+        const oldTracked = sourceState.files[bf.relPath];
+        if (oldTracked)
+        {
+          await copyBlobBetweenWorkspaces(storeRoot, sourceWorkspaceId, targetWorkspaceId, oldTracked.baselineBlob);
+          await copyBlobBetweenWorkspaces(storeRoot, sourceWorkspaceId, targetWorkspaceId, oldTracked.lastAfterBlob);
+          const remainingIds = oldTracked.batchIds.filter((id) => id !== batch.batchId);
+          mergeTrackedFileIntoState(targetState, newRel, bf.absPath, {
+            ...oldTracked,
+            batchIds: [batch.batchId],
+            editCount: 1,
+          });
+          if (remainingIds.length === 0)
+          {
+            delete sourceState.files[bf.relPath];
+          }
+          else
+          {
+            oldTracked.batchIds = remainingIds;
+          }
+        }
+      }
+
+      const movedBatch: BatchRecord = { ...batch, files: movedFiles };
+      if (!targetState.batches.some((b) => b.batchId === movedBatch.batchId))
+      {
+        targetState.batches.push(movedBatch);
+        targetState.batches.sort((a, b) => a.timestamp - b.timestamp);
+      }
+      bindInState(targetState, movedBatch);
+      if (targetState.batches.length > MAX_BATCHES_PER_WORKSPACE)
+      {
+        targetState.batches = targetState.batches.slice(targetState.batches.length - MAX_BATCHES_PER_WORKSPACE);
+      }
+      await writeWorkspaceState(storeRoot, targetState);
+
+      sourceState.batches.splice(batchIdx, 1);
+      if (sourceState.batches.length === 0 && Object.keys(sourceState.files).length === 0)
+      {
+        await removeEmptyWorkspaceDir(storeRoot, sourceWorkspaceId);
+      }
+      else
+      {
+        await writeWorkspaceState(storeRoot, sourceState);
+      }
+
+      return { ok: true, batchId: movedBatch.batchId };
+    });
+
+    if (relocated)
+    {
+      return relocated;
+    }
+  }
+
+  return { ok: false };
 }
 
 async function atomicWriteFile(filePath: string, data: Buffer | string, mode?: number | null): Promise<void>
@@ -700,7 +1185,25 @@ async function atomicWriteFile(filePath: string, data: Buffer | string, mode?: n
         // Best-effort mode preservation.
       }
     }
-    await fs.rename(tmpPath, filePath);
+    // Retry transient Windows EPERM/EACCES/EBUSY when another process momentarily reads state.json.
+    for (let attempt = 0; ; attempt++)
+    {
+      try
+      {
+        await fs.rename(tmpPath, filePath);
+        break;
+      }
+      catch (err)
+      {
+        const code = (err as NodeJS.ErrnoException).code;
+        const retryable = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+        if (!retryable || attempt >= 5)
+        {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+      }
+    }
   }
   catch (err)
   {
@@ -1170,26 +1673,102 @@ export function buildUnifiedDiffHunks(
   return { hunks, addedLines, deletedLines, truncated };
 }
 
-function isPathInsideWorkspace(workspacePath: string, targetPath: string): boolean
+function normalizePathForCmp(p: string): string
 {
-  const canonRoot = canonicalizeDirSync(workspacePath);
-  const resolvedTarget = path.resolve(targetPath);
-  const normRoot = process.platform === "win32" || process.platform === "darwin"
-    ? canonRoot.toLowerCase()
-    : canonRoot;
-  const normTarget = process.platform === "win32" || process.platform === "darwin"
-    ? resolvedTarget.toLowerCase()
-    : resolvedTarget;
-  const rel = path.relative(normRoot, normTarget);
-  if (!rel || rel === ".")
+  return process.platform === "win32" || process.platform === "darwin"
+    ? p.toLowerCase()
+    : p;
+}
+
+function canonicalizeFilePathSync(filePath: string): string
+{
+  const resolved = path.resolve(filePath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  if (!base || dir === resolved)
+  {
+    return resolved;
+  }
+  return path.join(canonicalizeDirSync(dir), base);
+}
+
+function isStrictSubdir(candidate: string, ancestor: string): boolean
+{
+  const canonCand = canonicalizeDirSync(candidate);
+  const canonAnc = canonicalizeDirSync(ancestor);
+  if (normalizePathForCmp(canonCand) === normalizePathForCmp(canonAnc))
   {
     return false;
   }
-  if (rel.startsWith("..") || path.isAbsolute(rel))
+  return isSameOrSubdir(canonCand, canonAnc);
+}
+
+function isValidProjectRoot(dirPath: string, env: NodeJS.ProcessEnv): boolean
+{
+  if (!dirPath || !path.isAbsolute(dirPath))
   {
     return false;
   }
-  const segments = toPosixPath(rel).split("/");
+  const canon = canonicalizeDirSync(dirPath);
+  return detectNonWorkspaceCwd(env, canon) === null;
+}
+
+function findShallowestAncestor(
+  targetDir: string,
+  candidates: readonly { workspacePath: string; updatedAt: number }[],
+  env: NodeJS.ProcessEnv,
+): { workspacePath: string; updatedAt: number } | null
+{
+  const canonTarget = canonicalizeDirSync(targetDir);
+  let best: { workspacePath: string; updatedAt: number; len: number } | null = null;
+  for (const cand of candidates)
+  {
+    if (!isValidProjectRoot(cand.workspacePath, env)) continue;
+    const canonCand = canonicalizeDirSync(cand.workspacePath);
+    if (!isSameOrSubdir(canonTarget, canonCand)) continue;
+    const len = canonCand.length;
+    if (!best || len < best.len || (len === best.len && cand.updatedAt > best.updatedAt))
+    {
+      best = { workspacePath: canonCand, updatedAt: cand.updatedAt, len };
+    }
+  }
+  return best ? { workspacePath: best.workspacePath, updatedAt: best.updatedAt } : null;
+}
+
+function findShallowestStrictAncestor(
+  targetDir: string,
+  candidates: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string | null
+{
+  const canonTarget = canonicalizeDirSync(targetDir);
+  let best: string | null = null;
+  for (const cand of candidates)
+  {
+    if (!isValidProjectRoot(cand, env)) continue;
+    const canonCand = canonicalizeDirSync(cand);
+    if (!isStrictSubdir(canonTarget, canonCand)) continue;
+    if (!best || canonCand.length < best.length)
+    {
+      best = canonCand;
+    }
+  }
+  return best;
+}
+
+// Tracked external files may be reverted too, while still blocking filesystem roots and .git internals.
+function isSafeRevertTarget(absPath: string): boolean
+{
+  if (!absPath || !path.isAbsolute(absPath))
+  {
+    return false;
+  }
+  const canon = canonicalizeFilePathSync(absPath);
+  if (path.parse(canon).root === canon)
+  {
+    return false;
+  }
+  const segments = toPosixPath(canon).split("/");
   if (segments.includes(".git"))
   {
     return false;
@@ -1197,8 +1776,84 @@ function isPathInsideWorkspace(workspacePath: string, targetPath: string): boole
   return true;
 }
 
+function computeTrackedRelPath(
+  workspacePath: string,
+  absPath: string,
+): { relPath: string; external: boolean }
+{
+  const canonRoot = canonicalizeDirSync(workspacePath);
+  const canonTarget = canonicalizeFilePathSync(absPath);
+  const rel = path.relative(normalizePathForCmp(canonRoot), normalizePathForCmp(canonTarget));
+  if (rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel))
+  {
+    // Recompute without lowercasing so original path casing is preserved on Windows/macOS.
+    const exactRel = path.relative(canonRoot, canonTarget);
+    return { relPath: toPosixPath(exactRel), external: false };
+  }
+  return { relPath: toPosixPath(canonTarget), external: true };
+}
+
+function hasUprojectFile(dirPath: string): boolean
+{
+  try
+  {
+    const entries = readdirSync(dirPath, { withFileTypes: true });
+    return entries.some((e) => e.isFile() && e.name.toLowerCase().endsWith(".uproject"));
+  }
+  catch
+  {
+    return false;
+  }
+}
+
+// Fallback when neither host workspacePaths nor MCP defaultWorkspaceRoot is available:
+// walk upward looking for the outermost .uproject or .git without climbing into $HOME or root.
+function inferFallbackProjectRoot(dirPath: string, env: NodeJS.ProcessEnv): string
+{
+  const startDir = canonicalizeDirSync(dirPath);
+  if (detectNonWorkspaceCwd(env, startDir) !== null)
+  {
+    return startDir;
+  }
+  let cur = startDir;
+  let foundUproject: string | null = null;
+  let foundGit: string | null = null;
+  for (let depth = 0; depth < 32; depth++)
+  {
+    if (detectNonWorkspaceCwd(env, cur) !== null) break;
+    if (hasUprojectFile(cur))
+    {
+      foundUproject = cur;
+    }
+    try
+    {
+      if (existsSync(path.join(cur, ".git")))
+      {
+        foundGit = cur;
+      }
+    }
+    catch
+    {
+      // Ignore inaccessible ancestor directories.
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return foundUproject ?? foundGit ?? startDir;
+}
+
+function isExternalToWorkspace(workspacePath: string, absPath: string): boolean
+{
+  const canonRoot = canonicalizeDirSync(workspacePath);
+  const canonTarget = canonicalizeFilePathSync(absPath);
+  const rel = path.relative(normalizePathForCmp(canonRoot), normalizePathForCmp(canonTarget));
+  return !rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel);
+}
+
 /**
  * Records a committed apply_edits batch into the workspace's persistent review store.
+ * Anchors subdirectories and external edits to the session's primary project root.
  */
 export async function recordApplyEditsBatch(options: {
   workspacePath: string;
@@ -1210,6 +1865,7 @@ export async function recordApplyEditsBatch(options: {
   conversationTitle?: string;
   userPrompt?: string;
   hookCallId?: string;
+  defaultWorkspaceRoot?: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<{
   workspaceId: string;
@@ -1224,7 +1880,17 @@ export async function recordApplyEditsBatch(options: {
 {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
-  const workspacePath = canonicalizeDirSync(options.workspacePath);
+  const resolved = await resolveTargetWorkspaceAndConversation({
+    storeRoot,
+    baseWorkspacePath: options.workspacePath,
+    conversationId: options.conversationId,
+    conversationTitle: options.conversationTitle,
+    userPrompt: options.userPrompt,
+    defaultWorkspaceRoot: options.defaultWorkspaceRoot,
+    summary: options.summary,
+    env,
+  });
+  const workspacePath = resolved.workspacePath;
   const workspaceId = computeWorkspaceId(workspacePath);
 
   return withWorkspaceLock(workspaceId, async () =>
@@ -1242,25 +1908,15 @@ export async function recordApplyEditsBatch(options: {
     };
     state.workspacePath = workspacePath;
 
-    const resolvedConv = options.conversationId?.trim()
-      ? {
-          conversationId: options.conversationId.trim(),
-          conversationTitle:
-            options.conversationTitle?.trim() ||
-            formatConversationTitle(options.conversationId.trim(), options.userPrompt, options.summary),
-          ...(options.userPrompt?.trim() ? { userPrompt: options.userPrompt.trim() } : {}),
-        }
-      : await resolveActiveConversation(storeRoot, workspaceId, options.summary);
-
     // Keep the first meaningful title for this conversation across multiple batches.
     const priorSameConv = state.batches.find(
       (b) =>
-        b.conversationId === resolvedConv.conversationId &&
+        b.conversationId === resolved.conversationId &&
         b.conversationTitle &&
         !b.conversationTitle.startsWith("对话 "),
     );
-    const conversationId = resolvedConv.conversationId;
-    const conversationTitle = priorSameConv?.conversationTitle ?? resolvedConv.conversationTitle;
+    const conversationId = resolved.conversationId;
+    const conversationTitle = priorSameConv?.conversationTitle ?? resolved.conversationTitle;
 
     const batchId = `b_${now.toString(36)}_${randomBytes(3).toString("hex")}`;
     const batchFiles: BatchFileEntry[] = [];
@@ -1268,7 +1924,8 @@ export async function recordApplyEditsBatch(options: {
 
     for (const w of options.writes)
     {
-      const relPath = toPosixPath(w.relPath);
+      const canonAbs = canonicalizeFilePathSync(w.absPath);
+      const { relPath } = computeTrackedRelPath(workspacePath, canonAbs);
       const beforeBlob = w.existed && w.originalBuffer !== null
         ? await writeBlob(storeRoot, workspaceId, w.originalBuffer)
         : null;
@@ -1276,7 +1933,7 @@ export async function recordApplyEditsBatch(options: {
 
       batchFiles.push({
         relPath,
-        absPath: w.absPath,
+        absPath: canonAbs,
         created: w.created,
         beforeExisted: w.existed,
         beforeBlob,
@@ -1287,7 +1944,7 @@ export async function recordApplyEditsBatch(options: {
 
       changedFiles.push({
         relPath,
-        absPath: w.absPath,
+        absPath: canonAbs,
         created: w.created,
         lineDelta: w.lineDelta,
       });
@@ -1298,7 +1955,7 @@ export async function recordApplyEditsBatch(options: {
         // Start a fresh review cycle for this file using pre-edit content as baseline.
         state.files[relPath] = {
           relPath,
-          absPath: w.absPath,
+          absPath: canonAbs,
           status: "pending",
           reviewed: false,
           created: w.created,
@@ -1315,7 +1972,7 @@ export async function recordApplyEditsBatch(options: {
       else
       {
         // Keep original baseline for cumulative diff, reset reviewed because new edits arrived.
-        prevFile.absPath = w.absPath;
+        prevFile.absPath = canonAbs;
         prevFile.lastAfterBlob = afterBlob;
         prevFile.lastTouchedAt = now;
         prevFile.editCount += 1;
@@ -1336,7 +1993,7 @@ export async function recordApplyEditsBatch(options: {
       source: options.source ?? "fast",
       conversationId,
       conversationTitle,
-      ...(resolvedConv.userPrompt ? { userPrompt: resolvedConv.userPrompt } : {}),
+      ...(resolved.userPrompt ? { userPrompt: resolved.userPrompt } : {}),
       ...(options.conversationId?.trim() ? { conversationBound: true } : {}),
       ...(options.hookCallId ? { hookCallId: options.hookCallId } : {}),
       files: batchFiles,
@@ -1349,11 +2006,15 @@ export async function recordApplyEditsBatch(options: {
 
     await writeWorkspaceState(storeRoot, state);
 
-    // Trigger asynchronous storage pruning so writes stay fast.
-    pruneStorageIfNeeded(storeRoot, getMaxStoreBytes(env)).catch(() =>
+    // Run storage pruning periodically and await it so no open state.json handle lingers
+    // on Windows to race with a subsequent PostToolUse review-hook process.
+    if (state.batches.length >= 20 && state.batches.length % 10 === 0)
     {
-      // Non-fatal maintenance error.
-    });
+      await pruneStorageIfNeeded(storeRoot, getMaxStoreBytes(env)).catch(() =>
+      {
+        // Non-fatal maintenance error.
+      });
+    }
 
     const pendingCount = Object.values(state.files).filter((f) => f.status === "pending").length;
     return {
@@ -1370,11 +2031,328 @@ export async function recordApplyEditsBatch(options: {
   });
 }
 
+const consolidationFingerprints = new Map<string, string>();
+
+// Re-assign turnIds for a conversation whose batches were merged from multiple legacy
+// child workspaces so a single dialogue turn is never split across directory entries.
+async function unifyMergedConversationTurns(
+  batches: BatchRecord[],
+  batchOriginWs: Map<string, string>,
+  env: NodeJS.ProcessEnv,
+): Promise<void>
+{
+  const byConv = new Map<string, BatchRecord[]>();
+  for (const b of batches)
+  {
+    const cid = b.conversationId || "default";
+    const list = byConv.get(cid) ?? [];
+    list.push(b);
+    byConv.set(cid, list);
+  }
+
+  for (const [cid, convBatches] of byConv)
+  {
+    const origins = new Set(convBatches.map((b) => batchOriginWs.get(b.batchId) ?? ""));
+    if (origins.size <= 1 || convBatches.length <= 1) continue;
+
+    convBatches.sort((a, b) => a.timestamp - b.timestamp);
+    const starts = await legacyTurnStarts(cid, env);
+    if (starts.length > 0)
+    {
+      let currentTurnId = convBatches[0]!.batchId;
+      let startIdx = -1;
+      for (const b of convBatches)
+      {
+        while (startIdx + 1 < starts.length && starts[startIdx + 1]!.timestamp <= b.timestamp)
+        {
+          startIdx++;
+          currentTurnId = b.batchId;
+        }
+        b.turnId = currentTurnId;
+        const prompt = starts[startIdx]?.prompt;
+        if (prompt && b.batchId === currentTurnId)
+        {
+          b.userPrompt = prompt;
+        }
+      }
+      continue;
+    }
+
+    // Without transcript history, merge overlapping or unended (origin, turnId) groups into
+    // one turn anchored at the earliest batchId of the merged span.
+    let currentTurnId = convBatches[0]!.batchId;
+    let prevEnded = Boolean(convBatches[0]!.turnEnded);
+    const originTurnMap = new Map<string, string>();
+    for (let i = 0; i < convBatches.length; i++)
+    {
+      const b = convBatches[i]!;
+      const originKey = `${batchOriginWs.get(b.batchId) ?? ""}:${b.turnId ?? b.batchId}`;
+      const mapped = originTurnMap.get(originKey);
+      if (i > 0 && !mapped && prevEnded)
+      {
+        currentTurnId = b.batchId;
+      }
+      else if (mapped)
+      {
+        currentTurnId = mapped;
+      }
+      originTurnMap.set(originKey, currentTurnId);
+      b.turnId = currentTurnId;
+      prevEnded = Boolean(b.turnEnded);
+    }
+  }
+}
+
+/**
+ * Automatically merges legacy child-directory workspace stores into their shallowest
+ * ancestor project store and cleans stale child entries from active-conversations.json.
+ */
+async function consolidateFragmentedWorkspaces(
+  storeRoot: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void>
+{
+  const wsParent = path.join(storeRoot, "workspaces");
+  const wsIds = await fs.readdir(wsParent).catch(() => [] as string[]);
+  if (wsIds.length === 0)
+  {
+    return;
+  }
+  const activeStat = await fs.stat(activeConversationsPath(storeRoot)).catch(() => null);
+  const fingerprint = `${[...wsIds].sort().join(",")}|${activeStat?.mtimeMs ?? 0}`;
+  if (consolidationFingerprints.get(storeRoot) === fingerprint)
+  {
+    return;
+  }
+
+  await withWorkspaceLock("__consolidate__", async () =>
+  {
+    const currentIds = await fs.readdir(wsParent).catch(() => [] as string[]);
+    const states: WorkspaceReviewState[] = [];
+    for (const id of currentIds)
+    {
+      const st = await readWorkspaceState(storeRoot, id);
+      if (st && st.workspacePath)
+      {
+        states.push(st);
+      }
+    }
+    const activeData = await readActiveConversationFile(storeRoot);
+    const activeWsPaths = Object.values(activeData.byWorkspace ?? {})
+      .map((e) => e.workspacePath)
+      .filter((p): p is string => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+    const activeConvPaths = Object.values(activeData.byConversation ?? {})
+      .map((e) => e.workspacePath)
+      .filter((p): p is string => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env));
+    const statePaths = states
+      .map((s) => s.workspacePath)
+      .filter((p) => isValidProjectRoot(p, env));
+
+    const allValidRoots = [...new Set([...statePaths, ...activeWsPaths, ...activeConvPaths])];
+    const childrenByParent = new Map<string, { parentPath: string; children: WorkspaceReviewState[] }>();
+    for (const st of states)
+    {
+      if (!isValidProjectRoot(st.workspacePath, env)) continue;
+      const parentPath = findShallowestStrictAncestor(st.workspacePath, allValidRoots, env);
+      if (!parentPath) continue;
+      const parentId = computeWorkspaceId(parentPath);
+      if (parentId === st.workspaceId) continue;
+      const group = childrenByParent.get(parentId) ?? { parentPath, children: [] };
+      group.children.push(st);
+      childrenByParent.set(parentId, group);
+    }
+
+    for (const [parentId, { parentPath, children }] of childrenByParent)
+    {
+      const childIds = children.map((c) => c.workspaceId).sort();
+      const lockIds = [parentId, ...childIds].sort();
+      const runWithLocks = async (idx: number): Promise<void> =>
+      {
+        if (idx >= lockIds.length)
+        {
+          const existingParent = await readWorkspaceState(storeRoot, parentId);
+          const parentState: WorkspaceReviewState = existingParent ?? {
+            version: 1,
+            workspaceId: parentId,
+            workspacePath: parentPath,
+            updatedAt: Date.now(),
+            files: {},
+            batches: [],
+            comments: [],
+          };
+          parentState.workspacePath = parentPath;
+
+          const batchOriginWs = new Map<string, string>();
+          const batchById = new Map<string, BatchRecord>();
+          for (const b of parentState.batches)
+          {
+            batchOriginWs.set(b.batchId, parentId);
+            batchById.set(b.batchId, b);
+          }
+
+          // Re-root existing parent files/comments too in case any path casing differs.
+          const commentById = new Map<string, ReviewComment>();
+          for (const c of parentState.comments)
+          {
+            commentById.set(c.id, c);
+          }
+
+          const mergedChildren: WorkspaceReviewState[] = [];
+          for (const childRef of children)
+          {
+            const child = await readWorkspaceState(storeRoot, childRef.workspaceId);
+            if (!child) continue;
+            mergedChildren.push(child);
+
+            // Copy all blobs from child to parent before rewriting parent state.
+            const childBlobsDir = workspaceBlobsDir(storeRoot, child.workspaceId);
+            const blobNames = await fs.readdir(childBlobsDir).catch(() => [] as string[]);
+            for (const name of blobNames)
+            {
+              if (!name.endsWith(".bin")) continue;
+              const hash = name.slice(0, -4);
+              await copyBlobBetweenWorkspaces(storeRoot, child.workspaceId, parentId, hash);
+            }
+
+            // Merge batches with relPaths recomputed relative to parentPath.
+            for (const b of child.batches)
+            {
+              if (batchById.has(b.batchId)) continue;
+              const remappedFiles = b.files.map((f) =>
+              {
+                const canonAbs = canonicalizeFilePathSync(f.absPath);
+                const { relPath } = computeTrackedRelPath(parentPath, canonAbs);
+                return { ...f, absPath: canonAbs, relPath };
+              });
+              const remappedBatch: BatchRecord = { ...b, files: remappedFiles };
+              batchOriginWs.set(remappedBatch.batchId, child.workspaceId);
+              batchById.set(remappedBatch.batchId, remappedBatch);
+            }
+
+            // Merge tracked files.
+            for (const file of Object.values(child.files))
+            {
+              const canonAbs = canonicalizeFilePathSync(file.absPath);
+              const { relPath } = computeTrackedRelPath(parentPath, canonAbs);
+              mergeTrackedFileIntoState(parentState, relPath, canonAbs, file);
+            }
+
+            // Merge comments deduplicated by id.
+            for (const c of child.comments)
+            {
+              if (commentById.has(c.id)) continue;
+              const absCandidate = path.isAbsolute(c.relPath)
+                ? c.relPath
+                : path.resolve(child.workspacePath, c.relPath);
+              const { relPath } = computeTrackedRelPath(parentPath, absCandidate);
+              commentById.set(c.id, { ...c, relPath });
+            }
+
+            if (child.reportedByConversation)
+            {
+              parentState.reportedByConversation = parentState.reportedByConversation ?? {};
+              for (const [cid, batchId] of Object.entries(child.reportedByConversation))
+              {
+                if (!parentState.reportedByConversation[cid])
+                {
+                  parentState.reportedByConversation[cid] = batchId;
+                }
+              }
+            }
+          }
+
+          const allBatches = [...batchById.values()].sort((a, b) => a.timestamp - b.timestamp);
+          await unifyMergedConversationTurns(allBatches, batchOriginWs, env);
+          parentState.batches = allBatches.length > MAX_BATCHES_PER_WORKSPACE
+            ? allBatches.slice(allBatches.length - MAX_BATCHES_PER_WORKSPACE)
+            : allBatches;
+          parentState.comments = [...commentById.values()];
+
+          await writeWorkspaceState(storeRoot, parentState);
+
+          for (const child of mergedChildren)
+          {
+            await removeEmptyWorkspaceDir(storeRoot, child.workspaceId);
+          }
+          return;
+        }
+        await withWorkspaceLock(lockIds[idx]!, () => runWithLocks(idx + 1));
+      };
+      await runWithLocks(0);
+    }
+
+    // Clean stale subdirectory entries in active-conversations.json and backfill byConversation.
+    await withWorkspaceLock("__active_conversations__", async () =>
+    {
+      const data = await readActiveConversationFile(storeRoot);
+      data.byConversation = data.byConversation ?? {};
+      let dirty = false;
+
+      const wsRootCandidates = [
+        ...Object.values(data.byWorkspace).map((e) => e.workspacePath).filter((p): p is string => typeof p === "string" && p.length > 0 && isValidProjectRoot(p, env)),
+        ...allValidRoots,
+      ];
+
+      for (const [k, entry] of Object.entries(data.byWorkspace))
+      {
+        if (!entry.workspacePath || !isValidProjectRoot(entry.workspacePath, env)) continue;
+        const anc = findShallowestStrictAncestor(entry.workspacePath, wsRootCandidates, env);
+        if (anc)
+        {
+          const ancId = computeWorkspaceId(anc);
+          const existing = data.byWorkspace[ancId];
+          if (!existing || entry.updatedAt > existing.updatedAt)
+          {
+            data.byWorkspace[ancId] = {
+              ...entry,
+              title: existing?.title && !existing.title.startsWith("对话 ") ? existing.title : entry.title,
+              workspacePath: anc,
+            };
+          }
+          delete data.byWorkspace[k];
+          dirty = true;
+        }
+      }
+
+      for (const entry of Object.values(data.byWorkspace))
+      {
+        if (!entry.conversationId || !entry.workspacePath) continue;
+        const existingConv = data.byConversation[entry.conversationId];
+        if (!existingConv || (existingConv.workspacePath && isStrictSubdir(existingConv.workspacePath, entry.workspacePath)))
+        {
+          data.byConversation[entry.conversationId] = entry;
+          dirty = true;
+        }
+      }
+
+      if (data.latest?.workspacePath && isValidProjectRoot(data.latest.workspacePath, env))
+      {
+        const anc = findShallowestStrictAncestor(data.latest.workspacePath, wsRootCandidates, env);
+        if (anc)
+        {
+          data.latest = { ...data.latest, workspacePath: anc };
+          dirty = true;
+        }
+      }
+
+      if (dirty)
+      {
+        await atomicWriteFile(activeConversationsPath(storeRoot), JSON.stringify(data, null, 2));
+      }
+    });
+
+    const finalIds = await fs.readdir(wsParent).catch(() => [] as string[]);
+    const finalStat = await fs.stat(activeConversationsPath(storeRoot)).catch(() => null);
+    consolidationFingerprints.set(storeRoot, `${[...finalIds].sort().join(",")}|${finalStat?.mtimeMs ?? 0}`);
+  });
+}
+
 export async function listTrackedWorkspaces(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<WorkspaceSummary[]>
 {
   const storeRoot = resolveReviewStoreRoot(env);
+  await consolidateFragmentedWorkspaces(storeRoot, env);
   const wsParent = path.join(storeRoot, "workspaces");
   let entries: string[];
   try
@@ -1516,6 +2494,7 @@ export async function getWorkspaceStateView(
       status: file.status,
       reviewed: file.reviewed,
       created: file.created,
+      external: isExternalToWorkspace(state.workspacePath, file.absPath),
       source: resolveMergedSource(fileSources.get(file.relPath)),
       externallyModified,
       deletedOnDisk,
@@ -1571,6 +2550,7 @@ export async function getWorkspaceStateView(
         status: reverted ? "reverted" : tracked?.status ?? "accepted",
         reviewed: reverted || (tracked?.reviewed ?? false),
         created: first.created,
+        external: isExternalToWorkspace(state.workspacePath, last.absPath),
         source: resolveMergedSource(sources),
         externallyModified: isLiveLatest ? (tracked?.externallyModified ?? false) : false,
         deletedOnDisk,
@@ -1877,6 +2857,7 @@ export async function getFileDiff(options: ReviewScope & {
       status,
       reviewed: status === "reverted" || (fileState?.reviewed ?? false),
       created,
+      external: isExternalToWorkspace(state.workspacePath, absPath),
       deletedOnDisk,
       externallyModified,
       isBinary: true,
@@ -1912,6 +2893,7 @@ export async function getFileDiff(options: ReviewScope & {
     status,
     reviewed: status === "reverted" || (fileState?.reviewed ?? false),
     created,
+    external: isExternalToWorkspace(state.workspacePath, absPath),
     deletedOnDisk,
     externallyModified,
     isBinary: false,
@@ -1949,11 +2931,11 @@ export async function revertTrackedFile(options: ReviewScope & {
     {
       return { ok: false, message: `File not tracked: ${relPath}`, relPath };
     }
-    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath))
+    if (!isSafeRevertTarget(fileState.absPath))
     {
       return {
         ok: false,
-        message: `Refused to revert path outside workspace boundary: ${relPath}`,
+        message: `Refused to revert unsafe path: ${relPath}`,
         relPath,
       };
     }
@@ -2079,11 +3061,11 @@ export async function revertTrackedHunk(options: ReviewScope & {
     {
       return { ok: false, message: `File not tracked: ${relPath}`, relPath };
     }
-    if (!isPathInsideWorkspace(state.workspacePath, fileState.absPath))
+    if (!isSafeRevertTarget(fileState.absPath))
     {
       return {
         ok: false,
-        message: `Refused to modify path outside workspace boundary: ${relPath}`,
+        message: `Refused to modify unsafe path: ${relPath}`,
         relPath,
       };
     }
@@ -2523,6 +3505,7 @@ async function removeUnreferencedBlobs(
   {
     return;
   }
+  const graceCutoff = Date.now() - 60_000;
   for (const name of files)
   {
     if (!name.endsWith(".bin")) continue;
@@ -2531,7 +3514,11 @@ async function removeUnreferencedBlobs(
     {
       try
       {
-        await fs.unlink(path.join(blobsDir, name));
+        const target = path.join(blobsDir, name);
+        // Skip recently created blobs so a concurrent process's pending batch never loses its snapshot.
+        const st = await fs.stat(target);
+        if (st.mtimeMs >= graceCutoff) continue;
+        await fs.unlink(target);
       }
       catch
       {
@@ -2722,13 +3709,15 @@ export async function stageNativeEditSnapshot(options: {
   }
 }
 
-function tryReadGitHeadBlob(workspacePath: string, relPath: string): Buffer | null
+function tryReadGitHeadBlob(workspacePath: string, relPath: string, absPath?: string): Buffer | null
 {
   try
   {
-    const posixRel = toPosixPath(relPath);
-    const out = execFileSync("git", ["show", `HEAD:${posixRel}`], {
-      cwd: workspacePath,
+    const useExternalDir = Boolean(absPath && isExternalToWorkspace(workspacePath, absPath));
+    const gitCwd = useExternalDir ? path.dirname(absPath!) : workspacePath;
+    const gitTarget = useExternalDir ? `./${path.basename(absPath!)}` : toPosixPath(relPath);
+    const out = execFileSync("git", ["show", `HEAD:${gitTarget}`], {
+      cwd: gitCwd,
       timeout: 1500,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
@@ -2806,15 +3795,23 @@ export async function recordNativePostEdit(options: {
 {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
-  const workspacePath = canonicalizeDirSync(options.workspacePath);
+  const resolvedTarget = await resolveTargetWorkspaceAndConversation({
+    storeRoot,
+    baseWorkspacePath: options.workspacePath,
+    conversationId: options.conversationId,
+    userPrompt: options.lastUserInput,
+    summary: options.toolName,
+    env,
+  });
+  const workspacePath = resolvedTarget.workspacePath;
   const workspaceId = computeWorkspaceId(workspacePath);
   const existingState = await readWorkspaceState(storeRoot, workspaceId);
 
   const writes: RecordedApplyWrite[] = [];
   for (const rawPath of options.targetPaths)
   {
-    const absPath = path.resolve(rawPath);
-    if (!isPathInsideWorkspace(workspacePath, absPath)) continue;
+    const absPath = canonicalizeFilePathSync(rawPath);
+    if (!isSafeRevertTarget(absPath)) continue;
 
     let newBuf: Buffer;
     let fileMode: number | null = null;
@@ -2829,7 +3826,7 @@ export async function recordNativePostEdit(options: {
       continue;
     }
 
-    const relPath = toPosixPath(path.relative(workspacePath, absPath));
+    const { relPath } = computeTrackedRelPath(workspacePath, absPath);
     const prevTracked = existingState?.files[relPath];
 
     let existed = true;
@@ -2844,7 +3841,7 @@ export async function recordNativePostEdit(options: {
     else
     {
       // First touch by native tool: try Git HEAD first, then reverse edit_file args.
-      const gitHead = tryReadGitHeadBlob(workspacePath, relPath);
+      const gitHead = tryReadGitHeadBlob(workspacePath, relPath, absPath);
       if (gitHead !== null)
       {
         originalBuffer = gitHead;
@@ -2932,7 +3929,15 @@ export async function commitNativeEditSnapshot(options: {
 {
   const env = options.env ?? process.env;
   const storeRoot = resolveReviewStoreRoot(env);
-  const workspacePath = canonicalizeDirSync(options.workspacePath);
+  const resolvedTarget = await resolveTargetWorkspaceAndConversation({
+    storeRoot,
+    baseWorkspacePath: options.workspacePath,
+    conversationId: options.conversationId,
+    userPrompt: options.lastUserInput,
+    summary: options.toolName,
+    env,
+  });
+  const workspacePath = resolvedTarget.workspacePath;
   const snapPath = options.toolCallId.trim()
     ? pendingNativeFilePath(storeRoot, options.toolCallId.trim())
     : "";
@@ -2962,11 +3967,12 @@ export async function commitNativeEditSnapshot(options: {
   const writes: RecordedApplyWrite[] = [];
   for (const item of entries)
   {
-    if (!isPathInsideWorkspace(workspacePath, item.absPath)) continue;
+    const absPath = canonicalizeFilePathSync(item.absPath);
+    if (!isSafeRevertTarget(absPath)) continue;
     let newBuf: Buffer;
     try
     {
-      newBuf = await fs.readFile(item.absPath);
+      newBuf = await fs.readFile(absPath);
     }
     catch
     {
@@ -2983,12 +3989,12 @@ export async function commitNativeEditSnapshot(options: {
       continue;
     }
 
-    const relPath = toPosixPath(path.relative(workspacePath, item.absPath));
+    const { relPath } = computeTrackedRelPath(workspacePath, absPath);
     const oldLines = originalBuffer ? parseTextLines(originalBuffer).lines.length : 0;
     const newLines = parseTextLines(newBuf).lines.length;
     writes.push({
       relPath,
-      absPath: item.absPath,
+      absPath,
       existed: item.existed,
       created: !item.existed,
       originalBuffer,
@@ -3150,6 +4156,7 @@ export async function findReviewContext(
   const cid = conversationId.trim();
   if (!cid && !batchId) return null;
   const storeRoot = resolveReviewStoreRoot(env);
+  await consolidateFragmentedWorkspaces(storeRoot, env);
   const wsParent = path.join(storeRoot, "workspaces");
   let ids: string[];
   try

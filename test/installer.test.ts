@@ -2747,7 +2747,7 @@ describe("installer", () => {
         }),
       );
       assert.equal(fullDocJson.ok, true);
-      assert.equal(fullDocJson.mcpTools.length, 5);
+      assert.equal(fullDocJson.mcpTools.length, 16);
       assert.equal(fullDocJson.toolLoading.profile, "full");
       assert.equal(fullDocJson.toolLoading.profileMismatch, false);
       assert.equal(fullDocJson.toolProfile.effective, "full");

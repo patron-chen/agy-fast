@@ -916,4 +916,468 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.doesNotMatch(html, /@media\s*\(min-width:\s*820px\)/);
     }
   });
+
+  it("anchors subdirectory apply_edits and native edits to the session's primary project root", async () =>
+  {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-anchor-proj-"));
+    const subA = path.join(projectRoot, "Plugins", "PluginA", "Source");
+    const subB = path.join(projectRoot, "Plugins", "PluginA", "Source", "Private");
+    const subC = path.join(projectRoot, "Source", "Game");
+    const anchorStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-anchor-store-"));
+    const anchorEnv: NodeJS.ProcessEnv = { ...process.env, AGY_FAST_REVIEW_DIR: anchorStore };
+    const convId = "conv-anchor-root";
+
+    try
+    {
+      await fs.mkdir(subB, { recursive: true });
+      await fs.mkdir(subC, { recursive: true });
+      const fileA = path.join(subA, "a.cpp");
+      const fileB = path.join(subB, "b.cpp");
+      const fileC = path.join(subC, "c.cpp");
+      await fs.writeFile(fileA, "int a = 1;\n", "utf8");
+      await fs.writeFile(fileB, "int b = 1;\n", "utf8");
+      await fs.writeFile(fileC, "int c = 1;\n", "utf8");
+
+      await recordActiveConversationContext({
+        conversationId: convId,
+        lastUserInput: "统一修改子目录代码",
+        cwd: projectRoot,
+        primaryWorkspace: projectRoot,
+        workspacePaths: [projectRoot],
+        env: anchorEnv,
+      });
+
+      // Edit 1 using subA as cwd
+      const r1 = await runApplyEdits(
+        { cwd: subA, edits: [{ path: "a.cpp", hunks: [{ target: "int a = 1;", replacement: "int a = 2;\nint a2 = 3;" }] }] },
+        { env: anchorEnv },
+      );
+      assert.equal(r1.isError, false);
+      const changed1 = (r1.structuredContent?.changedFiles as Array<{ relPath: string; addedLines?: number; deletedLines?: number }>)[0]!;
+      assert.equal(changed1.relPath, "Plugins/PluginA/Source/a.cpp");
+      assert.equal(changed1.addedLines, 2);
+      assert.equal(changed1.deletedLines, 1);
+
+      // Edit 2 using subB as cwd
+      const r2 = await runApplyEdits(
+        { cwd: subB, edits: [{ path: "b.cpp", hunks: [{ target: "int b = 1;", replacement: "int b = 2;" }] }] },
+        { env: anchorEnv },
+      );
+      assert.equal(r2.isError, false);
+
+      // Edit 3 via PostToolUse native edit_file while reporting subC in cwd
+      await fs.writeFile(fileC, "int c = 2;\n", "utf8");
+      const hookScript = path.resolve(process.cwd(), "dist", "review-hook.mjs");
+      const hookRun = spawnSync(process.execPath, [hookScript], {
+        input: JSON.stringify({
+          hookEventName: "PostToolUse",
+          conversationId: convId,
+          lastUserInput: "统一修改子目录代码",
+          cwd: subC,
+          workspacePaths: [projectRoot],
+          toolCall: {
+            id: "native_sub_c",
+            name: "edit_file",
+            args: { Path: fileC, Target: "int c = 1;", Replacement: "int c = 2;" },
+          },
+        }),
+        encoding: "utf8",
+        env: anchorEnv,
+      });
+      assert.equal(hookRun.status, 0, hookRun.stderr);
+
+      // All 3 edits must land inside the single primary projectRoot workspace/session/turn.
+      const workspaces = await listTrackedWorkspaces(anchorEnv);
+      assert.equal(workspaces.length, 1);
+      const rootWsId = computeWorkspaceId(projectRoot);
+      assert.equal(workspaces[0]!.workspaceId, rootWsId);
+      const view = await getWorkspaceStateView(rootWsId, anchorEnv);
+      assert.equal(view?.conversations.length, 1);
+      assert.equal(view?.conversations[0]?.turns.length, 1);
+      const turn = view!.conversations[0]!.turns[0]!;
+      assert.deepEqual(
+        turn.files.map((f) => f.relPath).sort(),
+        ["Plugins/PluginA/Source/Private/b.cpp", "Plugins/PluginA/Source/a.cpp", "Source/Game/c.cpp"],
+      );
+      assert.ok(turn.files.every((f) => !f.external));
+
+      const linked = await findReviewContext(convId, String(r1.structuredContent?.batchId), anchorEnv);
+      assert.equal(linked?.workspaceId, rootWsId);
+      assert.equal(linked?.turnId, turn.turnId);
+    }
+    finally
+    {
+      await fs.rm(projectRoot, { recursive: true, force: true });
+      await fs.rm(anchorStore, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks and supports full review/revert operations on external files within the same session", async () =>
+  {
+    const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ext-proj-"));
+    const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ext-engine-"));
+    const extStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ext-store-"));
+    const extEnv: NodeJS.ProcessEnv = { ...process.env, AGY_FAST_REVIEW_DIR: extStore };
+    const convId = "conv-external-files";
+
+    try
+    {
+      const extFastFile = path.join(externalDir, "EngineFast.cpp");
+      const extNativeFile = path.join(externalDir, "EngineNative.cpp");
+      await fs.writeFile(extFastFile, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n", "utf8");
+      await fs.writeFile(extNativeFile, "int flag = 0;\n", "utf8");
+
+      await recordActiveConversationContext({
+        conversationId: convId,
+        lastUserInput: "修改项目和外部引擎源码",
+        cwd: projectRoot,
+        primaryWorkspace: projectRoot,
+        workspacePaths: [projectRoot],
+        env: extEnv,
+      });
+
+      const r1 = await runApplyEdits(
+        {
+          cwd: externalDir,
+          edits: [
+            {
+              path: "EngineFast.cpp",
+              hunks: [
+                { target: "line1", replacement: "line1_mod" },
+                { target: "line8", replacement: "line8_mod" },
+              ],
+            },
+          ],
+        },
+        { env: extEnv },
+      );
+      assert.equal(r1.isError, false);
+      const rootWsId = computeWorkspaceId(projectRoot);
+      assert.equal(r1.structuredContent?.workspaceId, rootWsId);
+
+      // Native edit on another external file in the same session.
+      await fs.writeFile(extNativeFile, "int flag = 1;\n", "utf8");
+      const hookScript = path.resolve(process.cwd(), "dist", "review-hook.mjs");
+      const hookRun = spawnSync(process.execPath, [hookScript], {
+        input: JSON.stringify({
+          hookEventName: "PostToolUse",
+          conversationId: convId,
+          lastUserInput: "修改项目和外部引擎源码",
+          cwd: projectRoot,
+          workspacePaths: [projectRoot],
+          toolCall: {
+            id: "native_ext_1",
+            name: "edit_file",
+            args: { Path: extNativeFile, Target: "int flag = 0;", Replacement: "int flag = 1;" },
+          },
+        }),
+        encoding: "utf8",
+        env: extEnv,
+      });
+      assert.equal(hookRun.status, 0, hookRun.stderr);
+
+      const view = await getWorkspaceStateView(rootWsId, extEnv);
+      assert.ok(view);
+      const turn = view.conversations[0]!.turns[0]!;
+      assert.equal(turn.fileCount, 2);
+      const fastEntry = turn.files.find((f) => f.absPath.toLowerCase() === extFastFile.toLowerCase());
+      const nativeEntry = turn.files.find((f) => f.absPath.toLowerCase() === extNativeFile.toLowerCase());
+      assert.ok(fastEntry && nativeEntry);
+      assert.equal(fastEntry.external, true);
+      assert.equal(nativeEntry.external, true);
+      assert.ok(path.isAbsolute(fastEntry.relPath));
+
+      const extDiff = await getFileDiff({
+        workspaceId: rootWsId,
+        relPath: fastEntry.relPath,
+        mode: "conversation",
+        conversationId: convId,
+        turnId: turn.turnId,
+        contextLines: 1,
+        env: extEnv,
+      });
+      assert.ok(extDiff);
+      assert.equal(extDiff.external, true);
+      assert.equal(extDiff.hunks.length, 2);
+
+      // Hunk revert on external file
+      const hunkRev = await revertTrackedHunk({
+        workspaceId: rootWsId,
+        relPath: fastEntry.relPath,
+        hunkIndex: 1,
+        expectedHeader: extDiff.hunks[1]!.header,
+        conversationId: convId,
+        turnId: turn.turnId,
+        contextLines: 1,
+        env: extEnv,
+      });
+      assert.equal(hunkRev.ok, true);
+      const afterHunk = await fs.readFile(extFastFile, "utf8");
+      assert.ok(afterHunk.includes("line1_mod"));
+      assert.ok(afterHunk.includes("line8\n"));
+
+      // Comment + reviewed + conflict-protected full revert on external native file
+      const cmt = await upsertReviewComment({
+        workspaceId: rootWsId,
+        relPath: nativeEntry.relPath,
+        side: "new",
+        line: 1,
+        body: "Check engine flag",
+        env: extEnv,
+      });
+      assert.equal(cmt.ok, true);
+      const revMark = await setFileReviewed({
+        workspaceId: rootWsId,
+        relPath: fastEntry.relPath,
+        reviewed: true,
+        conversationId: convId,
+        turnId: turn.turnId,
+        env: extEnv,
+      });
+      assert.equal(revMark.reviewed, true);
+      const accepted = await acceptTrackedFiles({
+        workspaceId: rootWsId,
+        relPaths: [fastEntry.relPath],
+        conversationId: convId,
+        turnId: turn.turnId,
+        env: extEnv,
+      });
+      assert.equal(accepted.acceptedCount, 1);
+
+      await fs.writeFile(extNativeFile, "int flag = 999;\n", "utf8");
+      const conflictRev = await revertTrackedFile({
+        workspaceId: rootWsId,
+        relPath: nativeEntry.relPath,
+        force: false,
+        conversationId: convId,
+        turnId: turn.turnId,
+        env: extEnv,
+      });
+      assert.equal(conflictRev.conflict, true);
+
+      const forcedRev = await revertTrackedFile({
+        workspaceId: rootWsId,
+        relPath: nativeEntry.relPath,
+        force: true,
+        conversationId: convId,
+        turnId: turn.turnId,
+        env: extEnv,
+      });
+      assert.equal(forcedRev.ok, true);
+      assert.equal(await fs.readFile(extNativeFile, "utf8"), "int flag = 0;\n");
+    }
+    finally
+    {
+      await fs.rm(projectRoot, { recursive: true, force: true });
+      await fs.rm(externalDir, { recursive: true, force: true });
+      await fs.rm(extStore, { recursive: true, force: true });
+    }
+  });
+
+  it("relocates a batch written under another workspace when PostToolUse binds its anchored session", async () =>
+  {
+    const projA = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-reloc-a-"));
+    const projB = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-reloc-b-"));
+    const extDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-reloc-ext-"));
+    const relocStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-reloc-store-"));
+    const relocEnv: NodeJS.ProcessEnv = { ...process.env, AGY_FAST_REVIEW_DIR: relocStore };
+
+    try
+    {
+      const extFile = path.join(extDir, "shared-ext.ts");
+      await fs.writeFile(extFile, "export const X = 1;\n", "utf8");
+
+      await recordActiveConversationContext({
+        conversationId: "conv-A",
+        lastUserInput: "Session A",
+        cwd: projA,
+        primaryWorkspace: projA,
+        workspacePaths: [projA],
+        env: relocEnv,
+      });
+      await recordActiveConversationContext({
+        conversationId: "conv-B",
+        lastUserInput: "Session B",
+        cwd: projB,
+        primaryWorkspace: projB,
+        workspacePaths: [projB],
+        env: relocEnv,
+      });
+
+      // Because conv-B was most recent, apply_edits on extDir temporarily lands in projB.
+      const res = await runApplyEdits(
+        { cwd: extDir, edits: [{ path: "shared-ext.ts", hunks: [{ target: "export const X = 1;", replacement: "export const X = 2;" }] }] },
+        { env: relocEnv },
+      );
+      assert.equal(res.isError, false);
+      const batchId = String(res.structuredContent?.batchId);
+      const projAId = computeWorkspaceId(projA);
+      const projBId = computeWorkspaceId(projB);
+      assert.equal(res.structuredContent?.workspaceId, projBId);
+
+      // PostToolUse binds the batch authoritatively to conv-A, relocating batch + blobs to projA.
+      const bound = await bindLatestBatchToConversation({
+        workspacePath: projA,
+        conversationId: "conv-A",
+        lastUserInput: "Session A",
+        targetPaths: [extFile],
+        hookCallId: "reloc_hook_1",
+        env: relocEnv,
+      });
+      assert.equal(bound.ok, true);
+      assert.equal(bound.batchId, batchId);
+
+      const linked = await findReviewContext("conv-A", batchId, relocEnv);
+      assert.equal(linked?.workspaceId, projAId);
+      assert.equal(linked?.conversationId, "conv-A");
+
+      const viewA = await getWorkspaceStateView(projAId, relocEnv);
+      const viewB = await getWorkspaceStateView(projBId, relocEnv);
+      assert.equal(viewA?.conversations[0]?.fileCount, 1);
+      assert.equal(viewA?.conversations[0]?.files[0]?.external, true);
+      assert.equal(viewB, null);
+    }
+    finally
+    {
+      await fs.rm(projA, { recursive: true, force: true });
+      await fs.rm(projB, { recursive: true, force: true });
+      await fs.rm(extDir, { recursive: true, force: true });
+      await fs.rm(relocStore, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-consolidates legacy fragmented child-directory workspaces into their parent project", async () =>
+  {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mig-root-"));
+    const child1 = path.join(rootDir, "Plugins", "NvCloth", "Source");
+    const child2 = path.join(rootDir, "Plugins", "NvCloth", "Source", "Private");
+    const migStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mig-store-"));
+    const migEnv: NodeJS.ProcessEnv = { ...process.env, AGY_FAST_REVIEW_DIR: migStore };
+    const convId = "conv-legacy-frag";
+
+    try
+    {
+      await fs.mkdir(child2, { recursive: true });
+      const rootFile = path.join(rootDir, "Game.uproject");
+      const c1File = path.join(child1, "Build.cs");
+      const c2File = path.join(child2, "Cloth.cpp");
+      await fs.writeFile(rootFile, "{}\n", "utf8");
+      await fs.writeFile(c1File, "public class B {}\n", "utf8");
+      await fs.writeFile(c2File, "void Tick() {}\n", "utf8");
+
+      const rootId = computeWorkspaceId(rootDir);
+      const c1Id = computeWorkspaceId(child1);
+      const c2Id = computeWorkspaceId(child2);
+
+      const writeLegacyWs = async (wsId: string, wsPath: string, rel: string, abs: string, batchId: string, ts: number, blobHex: string, bodyText: string, commentId?: string) =>
+      {
+        const dir = path.join(migStore, "workspaces", wsId);
+        await fs.mkdir(path.join(dir, "blobs"), { recursive: true });
+        await fs.writeFile(path.join(dir, "blobs", `${blobHex}.bin`), bodyText, "utf8");
+        const state = {
+          version: 1,
+          workspaceId: wsId,
+          workspacePath: wsPath,
+          updatedAt: ts,
+          files: {
+            [rel]: {
+              relPath: rel,
+              absPath: abs,
+              status: "pending",
+              reviewed: false,
+              created: true,
+              baselineExisted: false,
+              baselineBlob: null,
+              baselineMode: null,
+              lastAfterBlob: blobHex,
+              firstTouchedAt: ts,
+              lastTouchedAt: ts,
+              editCount: 1,
+              batchIds: [batchId],
+            },
+          },
+          batches: [
+            {
+              batchId,
+              turnId: batchId,
+              turnEnded: false,
+              timestamp: ts,
+              summary: `Edit ${rel}`,
+              source: "fast",
+              conversationId: convId,
+              conversationTitle: "重构布料系统",
+              conversationBound: true,
+              files: [
+                {
+                  relPath: rel,
+                  absPath: abs,
+                  created: true,
+                  beforeExisted: false,
+                  beforeBlob: null,
+                  afterBlob: blobHex,
+                  hunkCount: 1,
+                  lineDelta: 1,
+                },
+              ],
+            },
+          ],
+          comments: commentId
+            ? [{ id: commentId, relPath: rel, side: "new", line: 1, endLine: 1, snippet: bodyText.trim(), body: "Legacy comment", createdAt: ts, updatedAt: ts }]
+            : [],
+        };
+        await fs.writeFile(path.join(dir, "state.json"), JSON.stringify(state, null, 2), "utf8");
+      };
+
+      const now = Date.now();
+      await writeLegacyWs(rootId, rootDir, "Game.uproject", rootFile, "b_root_1", now - 3000, "aaaaaaaaaaaaaaaa", "{}\n");
+      await writeLegacyWs(c1Id, child1, "Build.cs", c1File, "b_c1_2", now - 2000, "bbbbbbbbbbbbbbbb", "public class B {}\n");
+      await writeLegacyWs(c2Id, child2, "Cloth.cpp", c2File, "b_c2_3", now - 1000, "cccccccccccccccc", "void Tick() {}\n", "cmt_c2");
+
+      await fs.writeFile(
+        path.join(migStore, "active-conversations.json"),
+        JSON.stringify({
+          version: 1,
+          byWorkspace: {
+            [rootId]: { conversationId: convId, title: "重构布料系统", workspacePath: rootDir, updatedAt: now - 3000 },
+            [c1Id]: { conversationId: convId, title: "对话 legacy", workspacePath: child1, updatedAt: now - 2000 },
+            [c2Id]: { conversationId: convId, title: "对话 legacy", workspacePath: child2, updatedAt: now - 1000 },
+          },
+          latest: { conversationId: convId, title: "对话 legacy", workspacePath: child2, updatedAt: now - 1000 },
+        }, null, 2),
+        "utf8",
+      );
+
+      const workspaces = await listTrackedWorkspaces(migEnv);
+      assert.equal(workspaces.length, 1);
+      assert.equal(workspaces[0]!.workspaceId, rootId);
+      assert.equal(workspaces[0]!.batchCount, 3);
+      assert.equal(workspaces[0]!.commentCount, 1);
+
+      const view = await getWorkspaceStateView(rootId, migEnv);
+      assert.equal(view?.conversations.length, 1);
+      assert.equal(view?.conversations[0]?.turns.length, 1);
+      assert.deepEqual(
+        view!.conversations[0]!.turns[0]!.files.map((f) => f.relPath).sort(),
+        ["Game.uproject", "Plugins/NvCloth/Source/Build.cs", "Plugins/NvCloth/Source/Private/Cloth.cpp"],
+      );
+      assert.equal(view!.comments[0]!.relPath, "Plugins/NvCloth/Source/Private/Cloth.cpp");
+
+      // Legacy batchId from child2 still resolves to the consolidated parent turn.
+      const linked = await findReviewContext(convId, "b_c2_3", migEnv);
+      assert.equal(linked?.workspaceId, rootId);
+      assert.equal(linked?.turnId, view!.conversations[0]!.turns[0]!.turnId);
+
+      // Child workspace directories and stale active-conversations entries are cleaned up.
+      await assert.rejects(() => fs.stat(path.join(migStore, "workspaces", c1Id)));
+      await assert.rejects(() => fs.stat(path.join(migStore, "workspaces", c2Id)));
+      const cleanedActive = JSON.parse(await fs.readFile(path.join(migStore, "active-conversations.json"), "utf8"));
+      assert.deepEqual(Object.keys(cleanedActive.byWorkspace), [rootId]);
+      assert.equal(cleanedActive.latest.workspacePath, rootDir);
+    }
+    finally
+    {
+      await fs.rm(rootDir, { recursive: true, force: true });
+      await fs.rm(migStore, { recursive: true, force: true });
+    }
+  });
 });

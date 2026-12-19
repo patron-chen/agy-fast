@@ -41,6 +41,7 @@ interface WorkspaceFileSummary
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   source?: "fast" | "native" | "mixed";
   externallyModified: boolean;
   deletedOnDisk: boolean;
@@ -51,24 +52,6 @@ interface WorkspaceFileSummary
   commentCount: number;
 }
 
-interface BatchSummary
-{
-  batchId: string;
-  timestamp: number;
-  summary: string;
-  verifyStatus?: string;
-  conversationId?: string;
-  conversationTitle?: string;
-  fileCount: number;
-  files: Array<{
-    relPath: string;
-    absPath: string;
-    created: boolean;
-    hunkCount: number;
-    lineDelta: number;
-  }>;
-}
-
 interface ConversationFileSummary
 {
   relPath: string;
@@ -76,6 +59,7 @@ interface ConversationFileSummary
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   source?: "fast" | "native" | "mixed";
   externallyModified: boolean;
   deletedOnDisk: boolean;
@@ -131,7 +115,6 @@ interface WorkspaceStateView
   updatedAt: number;
   files: WorkspaceFileSummary[];
   conversations: ConversationSummary[];
-  batches: BatchSummary[];
   comments: ReviewComment[];
 }
 
@@ -168,6 +151,7 @@ interface FileDiffResult
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
+  external?: boolean;
   deletedOnDisk: boolean;
   externallyModified: boolean;
   isBinary: boolean;
@@ -202,10 +186,8 @@ interface UiState
   workspaces: WorkspaceSummary[];
   activeWorkspaceId: string | null;
   workspaceState: WorkspaceStateView | null;
-  viewMode: "conversation" | "cumulative" | "batch";
   activeConversationId: string | null;
   pinnedTurnId: string | null;
-  activeBatchId: string | null;
   fileFilter: "pending" | "all" | "resolved";
   filePaneWidth: number;
   filePaneCollapsed: boolean;
@@ -256,10 +238,8 @@ const state: UiState = {
   workspaces: [],
   activeWorkspaceId: null,
   workspaceState: null,
-  viewMode: "conversation",
   activeConversationId: null,
   pinnedTurnId: null,
-  activeBatchId: null,
   fileFilter: "pending",
   filePaneWidth: initialLayout.filePaneWidth,
   filePaneCollapsed: initialLayout.filePaneCollapsed,
@@ -511,67 +491,15 @@ function getConversationScope(): ReviewSummary | null
 
 function selectedScope(): { conversationId?: string; turnId?: string }
 {
-  if (state.viewMode !== "conversation" || !state.activeConversationId) return {};
+  if (!state.activeConversationId) return {};
   return { conversationId: state.activeConversationId, turnId: getActiveTurn()?.turnId };
 }
 
-function getVisibleFiles(): Array<{
-  relPath: string;
-  absPath: string;
-  status: "pending" | "accepted" | "reverted";
-  reviewed: boolean;
-  created: boolean;
-  source?: "fast" | "native" | "mixed";
-  isLiveLatest?: boolean;
-  externallyModified: boolean;
-  deletedOnDisk: boolean;
-  addedLines: number;
-  deletedLines: number;
-  commentCount: number;
-  editCount?: number;
-  lineDelta?: number;
-}>
+function getVisibleFiles(): ConversationFileSummary[]
 {
-  const ws = state.workspaceState;
-  if (!ws) return [];
-
-  if (state.viewMode === "conversation")
-  {
-    const conv = getConversationScope();
-    if (!conv) return [];
-    return conv.files.filter((f) =>
-    {
-      if (state.fileFilter === "pending") return f.status === "pending";
-      if (state.fileFilter === "resolved") return f.status !== "pending";
-      return true;
-    });
-  }
-
-  if (state.viewMode === "batch")
-  {
-    const batch = ws.batches.find((b) => b.batchId === state.activeBatchId) ?? ws.batches[0];
-    if (!batch) return [];
-    const fileMap = new Map(ws.files.map((f) => [f.relPath, f]));
-    return batch.files.map((bf) =>
-    {
-      const tracked = fileMap.get(bf.relPath);
-      return {
-        relPath: bf.relPath,
-        absPath: bf.absPath,
-        status: tracked?.status ?? "accepted",
-        reviewed: tracked?.reviewed ?? false,
-        created: bf.created,
-        externallyModified: tracked?.externallyModified ?? false,
-        deletedOnDisk: tracked?.deletedOnDisk ?? false,
-        addedLines: bf.lineDelta > 0 ? bf.lineDelta : 0,
-        deletedLines: bf.lineDelta < 0 ? -bf.lineDelta : 0,
-        commentCount: tracked?.commentCount ?? 0,
-        lineDelta: bf.lineDelta,
-      };
-    });
-  }
-
-  return ws.files.filter((f) =>
+  const conv = getConversationScope();
+  if (!conv) return [];
+  return conv.files.filter((f) =>
   {
     if (state.fileFilter === "pending") return f.status === "pending";
     if (state.fileFilter === "resolved") return f.status !== "pending";
@@ -658,22 +586,11 @@ async function loadWorkspaceState(
   }
 
   // Auto-switch filter if pending is empty in current scope but resolved files exist.
-  const activeScopeFiles =
-    state.viewMode === "conversation"
-      ? (getConversationScope()?.files ?? [])
-      : state.workspaceState.files;
+  const activeScopeFiles = getConversationScope()?.files ?? [];
   const activeScopePending = activeScopeFiles.filter((f) => f.status === "pending").length;
   if (state.fileFilter === "pending" && activeScopePending === 0 && activeScopeFiles.length > 0)
   {
     state.fileFilter = "all";
-  }
-
-  if (
-    !state.activeBatchId ||
-    !state.workspaceState.batches.some((b) => b.batchId === state.activeBatchId)
-  )
-  {
-    state.activeBatchId = state.workspaceState.batches[0]?.batchId ?? null;
   }
 
   const visible = getVisibleFiles();
@@ -689,7 +606,7 @@ async function loadWorkspaceState(
 
 async function loadSelectedDiff(): Promise<void>
 {
-  const { activeWorkspaceId: workspaceId, selectedRelPath: relPath, viewMode: mode, activeDiff } = state;
+  const { activeWorkspaceId: workspaceId, selectedRelPath: relPath, activeDiff } = state;
   if (!workspaceId || !relPath)
   {
     state.activeDiff = null;
@@ -698,14 +615,13 @@ async function loadSelectedDiff(): Promise<void>
     return;
   }
 
-  const batchId = mode === "batch" ? state.activeBatchId ?? undefined : undefined;
+  const mode = "conversation" as const;
   const { conversationId, turnId } = selectedScope();
   // Leave the current diff visible until fresh data for the same selection is ready.
   const sameDiff =
     activeDiff?.workspaceId === workspaceId &&
     activeDiff.relPath === relPath &&
     activeDiff.mode === mode &&
-    activeDiff.batchId === batchId &&
     activeDiff.conversationId === conversationId &&
     activeDiff.turnId === turnId;
   if (!sameDiff)
@@ -717,7 +633,7 @@ async function loadSelectedDiff(): Promise<void>
   }
 
   const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", {
-    workspaceId, relPath, mode, batchId, conversationId, turnId, contextLines: 3,
+    workspaceId, relPath, mode, conversationId, turnId, contextLines: 3,
   });
   state.activeDiff = data?.diff ?? null;
   state.diffLoading = false;
@@ -1324,7 +1240,8 @@ function renderDiffPane(): string
 
   const statusBadges: string[] = [];
   const historical = diff.mode === "conversation" && diff.isLiveLatest === false;
-  if (historical) statusBadges.push(`<span class="pill" title="历史快照只读。可在整个会话或累计总 Diff 中处理待审文件。">历史快照</span>`);
+  if (historical) statusBadges.push(`<span class="pill" title="历史快照只读。可切换到「整个会话」处理待审文件。">历史快照</span>`);
+  if (diff.external) statusBadges.push(`<span class="pill pill-warn" title="位于当前项目目录之外的追踪文件">外部</span>`);
   if (diff.created) statusBadges.push(`<span class="pill pill-ok">NEW</span>`);
   if (diff.status === "accepted") statusBadges.push(`<span class="pill pill-accent">已 Accept</span>`);
   if (diff.status === "reverted") statusBadges.push(`<span class="pill">已 Revert</span>`);
@@ -1490,11 +1407,8 @@ function render(preserveScroll = false): void
   const activeTurn = getActiveTurn();
   const convList = ws?.conversations ?? [];
   const turns = activeConv?.turns ?? [];
-  const scopeFiles =
-    state.viewMode === "conversation"
-      ? (getConversationScope()?.files ?? [])
-      : (ws?.files ?? []);
-  const canAccept = scopeFiles.some((f) => f.status === "pending" && (!("isLiveLatest" in f) || f.isLiveLatest));
+  const scopeFiles = getConversationScope()?.files ?? [];
+  const canAccept = scopeFiles.some((f) => f.status === "pending" && f.isLiveLatest);
   const pendingCount = scopeFiles.filter((f) => f.status === "pending").length;
   const reviewedCount = scopeFiles.filter((f) => f.status === "pending" && f.reviewed).length;
   const resolvedCount = scopeFiles.filter((f) => f.status !== "pending").length;
@@ -1502,7 +1416,7 @@ function render(preserveScroll = false): void
   const visibleFiles = getVisibleFiles();
 
   const conversationSelector =
-    state.viewMode === "conversation" && convList.length > 0
+    convList.length > 0
       ? `
         <select class="select" id="conversation-select" aria-label="会话" style="max-width:100%;flex:1 1 140px;">
           ${convList
@@ -1517,7 +1431,7 @@ function render(preserveScroll = false): void
       : "";
 
   const turnSelector =
-    state.viewMode === "conversation" && turns.length > 0
+    turns.length > 0
       ? `
         <select class="select" id="turn-select" aria-label="修改轮次" style="max-width:100%;flex:2 1 220px;">
           ${turns.map((turn, i) =>
@@ -1526,23 +1440,6 @@ function render(preserveScroll = false): void
             return `<option value="${escapeHtml(turn.turnId)}" ${turn.turnId === activeTurn?.turnId ? "selected" : ""}>${escapeHtml(label)}</option>`;
           }).join("")}
           ${turns.length > 1 ? `<option value="all" ${!activeTurn ? "selected" : ""}>整个会话 · ${activeConv?.fileCount} 文件</option>` : ""}
-        </select>
-      `
-      : "";
-
-  const batchSelector =
-    state.viewMode === "batch" && ws && ws.batches.length > 0
-      ? `
-        <select class="select" id="batch-select" style="max-width:100%;flex:1;">
-          ${ws.batches
-            .map((b, idx) =>
-            {
-              const num = ws.batches.length - idx;
-              const verify = b.verifyStatus ? ` [${b.verifyStatus}]` : "";
-              const label = `#${num} · ${formatTimeShort(b.timestamp)} · ${b.fileCount} 文件${verify} · ${b.summary}`;
-              return `<option value="${escapeHtml(b.batchId)}" ${b.batchId === state.activeBatchId ? "selected" : ""}>${escapeHtml(label)}</option>`;
-            })
-            .join("")}
         </select>
       `
       : "";
@@ -1576,13 +1473,14 @@ function render(preserveScroll = false): void
             return `
               <div class="file-item ${selected} status-${f.status}" data-action="select-file" data-rel-path="${escapeHtml(f.relPath)}">
                 ${
-                  state.viewMode !== "batch" && f.status === "pending" && f.isLiveLatest !== false
+                  f.status === "pending" && f.isLiveLatest !== false
                     ? `<input type="checkbox" class="file-check" title="标记已审阅" data-action="toggle-reviewed" data-rel-path="${escapeHtml(f.relPath)}" ${f.reviewed ? "checked" : ""} />`
                     : ""
                 }
                 <div class="file-meta">
                   <div class="file-name-row">
                     ${badge}
+                    ${f.external ? `<span class="pill pill-warn" title="位于当前项目目录之外的追踪文件">外部</span>` : ""}
                     <span class="file-basename" title="${escapeHtml(f.relPath)}">${escapeHtml(base)}</span>
                     ${f.source === "mixed" ? `<span class="pill" title="含 agy-fast 与原生编辑">F+N</span>` : f.source === "native" ? `<span class="pill" title="原生 edit_file/write_file 修改">NTV</span>` : ""}
                     ${f.editCount && f.editCount > 1 ? `<span class="pill" title="本视图内合并了 ${f.editCount} 次修改">×${f.editCount}</span>` : ""}
@@ -1622,24 +1520,20 @@ function render(preserveScroll = false): void
           <button class="btn btn-xs" data-action="refresh">刷新</button>
           ${
             canAccept
-              ? state.viewMode === "conversation"
-                ? `<button class="btn btn-xs btn-ok" data-action="accept-scope">Accept ${activeTurn ? "本轮" : "本会话"}</button>`
-                : `<button class="btn btn-xs btn-ok" data-action="accept-all">Accept 全部</button>`
+              ? `<button class="btn btn-xs btn-ok" data-action="accept-scope">Accept ${activeTurn ? "本轮" : "本会话"}</button>`
               : ""
           }
           ${totalResolvedAll > 0 ? `<button class="btn btn-xs" data-action="clear-resolved" title="清理已 Accept/Revert 记录">清理已处理</button>` : ""}
         </div>
       </div>
-      <div class="topbar-row">
-        <div class="segmented">
-          <button class="${state.viewMode === "conversation" ? "active" : ""}" data-action="set-view-mode" data-mode="conversation">按轮次 (${turns.length})</button>
-          <button class="${state.viewMode === "cumulative" ? "active" : ""}" data-action="set-view-mode" data-mode="cumulative">累计总 Diff</button>
-          <button class="${state.viewMode === "batch" ? "active" : ""}" data-action="set-view-mode" data-mode="batch">按批次 (${ws?.batches.length ?? 0})</button>
-        </div>
-        ${conversationSelector}
-        ${turnSelector}
-        ${batchSelector}
-      </div>
+      ${
+        conversationSelector || turnSelector
+          ? `<div class="topbar-row">
+              ${conversationSelector}
+              ${turnSelector}
+            </div>`
+          : ""
+      }
     </div>
     ${toastHtml}
     <div class="main-body" id="main-body" style="--file-pane-width:${effectiveFilePaneWidth}px;">
@@ -1650,15 +1544,9 @@ function render(preserveScroll = false): void
               ? `<button class="btn btn-xs" data-action="toggle-file-pane" title="展开文件列表">▸</button>`
               : `
                 <div class="file-filter-tabs">
-                  ${
-                    state.viewMode !== "batch"
-                      ? `
-                        <button class="${state.fileFilter === "pending" ? "active" : ""}" data-action="set-filter" data-filter="pending">待审 (${pendingCount})</button>
-                        <button class="${state.fileFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部 (${scopeFiles.length})</button>
-                        <button class="${state.fileFilter === "resolved" ? "active" : ""}" data-action="set-filter" data-filter="resolved">已处理 (${resolvedCount})</button>
-                      `
-                      : `<span style="font-size:11px;color:var(--fg-2);font-weight:600;white-space:nowrap;">本批次修改 (${visibleFiles.length})</span>`
-                  }
+                  <button class="${state.fileFilter === "pending" ? "active" : ""}" data-action="set-filter" data-filter="pending">待审 (${pendingCount})</button>
+                  <button class="${state.fileFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部 (${scopeFiles.length})</button>
+                  <button class="${state.fileFilter === "resolved" ? "active" : ""}" data-action="set-filter" data-filter="resolved">已处理 (${resolvedCount})</button>
                 </div>
                 <button class="btn btn-xs" data-action="toggle-file-pane" title="收起文件列表">◂</button>
               `
@@ -1746,7 +1634,6 @@ function bindGlobalEvents(): void
         state.selectedRelPath = null;
         state.activeConversationId = null;
         state.pinnedTurnId = null;
-        state.activeBatchId = null;
         void loadWorkspaceState(wsId);
       }
       return;
@@ -1772,19 +1659,6 @@ function bindGlobalEvents(): void
       state.selectedRelPath = visible.find((f) => f.relPath === state.selectedRelPath)?.relPath ??
         visible[0]?.relPath ?? null;
       void loadSelectedDiff();
-      return;
-    }
-    if (target.id === "batch-select")
-    {
-      const batchId = (target as HTMLSelectElement).value;
-      if (batchId)
-      {
-        state.activeBatchId = batchId;
-        const visible = getVisibleFiles();
-        state.selectedRelPath = visible[0]?.relPath ?? null;
-        render();
-        void loadSelectedDiff();
-      }
       return;
     }
     if (target.getAttribute("data-action") === "toggle-reviewed")
@@ -1819,9 +1693,6 @@ function bindGlobalEvents(): void
       case "refresh":
         void loadWorkspaces();
         break;
-      case "accept-all":
-        void handleAccept();
-        break;
       case "accept-scope":
       {
         const conv = getConversationScope();
@@ -1837,22 +1708,6 @@ function bindGlobalEvents(): void
       case "clear-resolved":
         void handleClearResolved();
         break;
-      case "set-view-mode":
-      {
-        const mode = target.getAttribute("data-mode") as "conversation" | "cumulative" | "batch";
-        if (mode && mode !== state.viewMode)
-        {
-          state.viewMode = mode;
-          const visible = getVisibleFiles();
-          if (!visible.some((f) => f.relPath === state.selectedRelPath))
-          {
-            state.selectedRelPath = visible[0]?.relPath ?? null;
-          }
-          render();
-          void loadSelectedDiff();
-        }
-        break;
-      }
       case "set-filter":
       {
         const filter = target.getAttribute("data-filter") as "pending" | "all" | "resolved";
@@ -2030,9 +1885,30 @@ function bindGlobalEvents(): void
       case "jump-comment":
       {
         const relPath = target.getAttribute("data-rel-path");
-        if (relPath && relPath !== state.selectedRelPath)
+        if (relPath)
         {
-          state.viewMode = "cumulative";
+          const currentConv = getActiveConversation();
+          const currentTurn = getActiveTurn();
+          if (currentTurn && !currentTurn.files.some((f) => f.relPath === relPath))
+          {
+            if (currentConv?.files.some((f) => f.relPath === relPath))
+            {
+              state.pinnedTurnId = "all";
+              userPinnedConversation = true;
+            }
+            else
+            {
+              const ownerConv = state.workspaceState?.conversations.find((c) =>
+                c.files.some((f) => f.relPath === relPath),
+              );
+              if (ownerConv)
+              {
+                state.activeConversationId = ownerConv.conversationId;
+                state.pinnedTurnId = ownerConv.turns.length > 1 ? "all" : null;
+                userPinnedConversation = true;
+              }
+            }
+          }
           state.fileFilter = "all";
           state.selectedRelPath = relPath;
           render();
@@ -2270,13 +2146,11 @@ async function openSidecarReview(target: "link" | "latest"): Promise<void>
   missingReviewLink = Boolean(batchId && (!ctx.workspaceId || !ctx.conversationId || !ctx.turnId));
   userPinnedWorkspace = Boolean(batchId);
   userPinnedConversation = Boolean(batchId);
-  state.viewMode = "conversation";
   state.fileFilter = batchId ? "all" : "pending";
   state.activeWorkspaceId = ctx.workspaceId ?? null;
   state.workspaceState = null;
   state.activeConversationId = ctx.conversationId ?? null;
   state.pinnedTurnId = ctx.turnId ?? null;
-  state.activeBatchId = batchId ?? null;
   state.selectedRelPath = null;
   state.activeDiff = null;
   state.pendingRevertConflict = null;
@@ -2430,7 +2304,6 @@ async function bootstrap(): Promise<void>
       userPinnedWorkspace = false;
       userPinnedConversation = false;
       state.pinnedTurnId = null;
-      state.viewMode = "conversation";
       state.fileFilter = "pending";
     }
     const prevUpdatedAt = state.workspaceState?.updatedAt ?? 0;

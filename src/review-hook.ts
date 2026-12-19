@@ -139,7 +139,7 @@ function writeAndExit(payload: string): void
   }
 }
 
-function extractEditTargetPaths(rawEdits: unknown): string[]
+function extractEditTargetPaths(rawEdits: unknown, baseCwd?: string): string[]
 {
   let list: unknown[] | null = null;
   if (Array.isArray(rawEdits))
@@ -167,7 +167,14 @@ function extractEditTargetPaths(rawEdits: unknown): string[]
       const p = (item as Record<string, unknown>).path;
       if (typeof p === "string" && p.trim())
       {
-        out.push(p.trim());
+        const trimmed = p.trim();
+        out.push(
+          path.isAbsolute(trimmed)
+            ? path.resolve(trimmed)
+            : baseCwd
+              ? path.resolve(baseCwd, trimmed)
+              : trimmed,
+        );
       }
     }
   }
@@ -212,24 +219,40 @@ function resolveEffectiveWorkspace(
   targetPaths: string[],
 ): string
 {
-  if (argCwd && path.isAbsolute(argCwd)) return argCwd;
-  // Prefer the workspace root that actually contains the edited target file.
-  for (const ws of workspacePaths)
+  const validWs = workspacePaths.filter((w) => w && path.isAbsolute(w));
+  const normalize = (p: string) =>
+    (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p)
+      .replace(/[\\/]+$/, "");
+
+  // Priority 1: host workspacePaths (prefer one containing edited files or argCwd).
+  if (validWs.length > 0)
   {
-    if (!ws || !path.isAbsolute(ws)) continue;
-    const normWs = (process.platform === "win32" || process.platform === "darwin" ? ws.toLowerCase() : ws).replace(/[\\/]+$/, "");
-    for (const tp of targetPaths)
+    for (const ws of validWs)
     {
-      const normTp = process.platform === "win32" || process.platform === "darwin" ? tp.toLowerCase() : tp;
-      if (normTp.startsWith(normWs + path.sep) || normTp.startsWith(normWs + "/"))
+      const normWs = normalize(ws);
+      const containsTarget = targetPaths.some((tp) =>
       {
-        return ws;
+        if (!path.isAbsolute(tp)) return false;
+        const normTp = normalize(tp);
+        return normTp === normWs || normTp.startsWith(normWs + path.sep) || normTp.startsWith(normWs + "/");
+      });
+      if (containsTarget) return ws;
+      if (argCwd && path.isAbsolute(argCwd))
+      {
+        const normArg = normalize(argCwd);
+        if (normArg === normWs || normArg.startsWith(normWs + path.sep) || normArg.startsWith(normWs + "/"))
+        {
+          return ws;
+        }
       }
     }
+    return validWs[0]!;
   }
+  // Priority 2: host payload cwd.
   if (payloadCwd && path.isAbsolute(payloadCwd)) return payloadCwd;
-  const firstWs = workspacePaths.find((w) => w && path.isAbsolute(w));
-  return firstWs ?? "";
+  // Priority 3: tool arg cwd only when the host supplied neither workspacePaths nor cwd.
+  if (argCwd && path.isAbsolute(argCwd)) return argCwd;
+  return "";
 }
 
 async function handlePostToolUse(payload: HookPayload): Promise<void>
@@ -294,6 +317,7 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
       conversationId: conversationId.trim(),
       ...(lastUserInput.trim() ? { lastUserInput: lastUserInput.trim() } : {}),
       cwd: effectiveWorkspace || payloadCwd || undefined,
+      primaryWorkspace: rawWorkspacePaths[0] || effectiveWorkspace || undefined,
       workspacePaths: rawWorkspacePaths,
       env: process.env,
     });
@@ -329,7 +353,8 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
   }
 
   const argCwd = typeof toolArgs.cwd === "string" && toolArgs.cwd.trim() ? toolArgs.cwd.trim() : "";
-  const targetPaths = extractEditTargetPaths(toolArgs.edits);
+  const resolveBase = argCwd || payloadCwd || rawWorkspacePaths[0] || "";
+  const targetPaths = extractEditTargetPaths(toolArgs.edits, resolveBase);
   const effectiveWorkspace = resolveEffectiveWorkspace(
     argCwd,
     payloadCwd,

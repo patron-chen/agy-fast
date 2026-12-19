@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TranscriptStep } from "../benchmark-core.js";
 import type { BatchRecord } from "./review-store.js";
 
-interface TurnStart
+export interface TurnStart
 {
   timestamp: number;
   prompt?: string;
@@ -58,7 +58,7 @@ export async function readTurnTimeline(file?: string)
   return { starts, waiting };
 }
 
-async function legacyTurnStarts(conversationId: string, env: NodeJS.ProcessEnv): Promise<TurnStart[]>
+export async function legacyTurnStarts(conversationId: string, env: NodeJS.ProcessEnv): Promise<TurnStart[]>
 {
   if (conversationId === "default" || !/^[\w-]+$/.test(conversationId)) return [];
   const home = env.GEMINI_HOME || path.join(os.homedir(), ".gemini");

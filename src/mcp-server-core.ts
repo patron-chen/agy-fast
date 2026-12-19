@@ -596,6 +596,7 @@ export function createAgyFastServer(
       return runApplyEdits(resolved.value, {
         env,
         toolSummary: typeof args.toolSummary === "string" ? args.toolSummary : undefined,
+        defaultWorkspaceRoot: defaultCwd,
       });
     },
   );

@@ -17,6 +17,20 @@ const EXPECTED_MCP_TOOLS = [
   "quick_outline",
   "run_checks",
 ];
+// Companion Review MCP App tools registered automatically when apply_edits is enabled.
+const REVIEW_APP_TOOLS = new Set([
+  "open_review",
+  "review_list_workspaces",
+  "review_get_state",
+  "review_get_diff",
+  "review_revert_file",
+  "review_revert_hunk",
+  "review_set_reviewed",
+  "review_accept",
+  "review_comment_upsert",
+  "review_comment_delete",
+  "review_clear_workspace",
+]);
 const TOOL_PROFILES = {
   full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
   readonly: ["batch_search", "quick_outline", "read_slices"],
@@ -3628,9 +3642,14 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const toolLoadingMismatch =
     (effectiveToolLoading === "lazy" && totalEagerCount > 0) ||
     (effectiveToolLoading === "eager" && eagerToolCount < mcpConfigTools.length);
+  const reviewAppAllowed =
+    mcpConfigTools.includes("apply_edits") && process.env.AGY_FAST_REVIEW_APP !== "0";
+  const coreLiveTools = reviewAppAllowed
+    ? mcpCheck.tools.filter((t) => !REVIEW_APP_TOOLS.has(t))
+    : mcpCheck.tools;
   const profileMismatch =
     !sameToolSet(effectiveProfileTools, mcpConfigTools) ||
-    (!report.mcpError && !sameToolSet(effectiveProfileTools, mcpCheck.tools));
+    (!report.mcpError && !sameToolSet(effectiveProfileTools, coreLiveTools));
   const rawHostOverride = process.env.AGY_FAST_HOST?.trim() || "";
   const validHostOverride =
     /^(?:cli|desktop|app|antigravity|ide|unknown)(?:[@\-/\s]v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)?$/i.test(
@@ -3745,7 +3764,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     (await canonicalizeEntryComparePath(getGlobalPluginDir()));
 
   const missingTools = mcpConfigTools.filter((t) => !mcpCheck.tools.includes(t));
-  const unexpectedTools = mcpCheck.tools.filter((t) => !mcpConfigTools.includes(t));
+  const unexpectedTools = coreLiveTools.filter((t) => !mcpConfigTools.includes(t));
   const hasAllExpectedTools = missingTools.length === 0 && unexpectedTools.length === 0;
   const hasLocalRules =
     report.agyValidated === false ? await hasLocalRuleFiles(targetDir) : false;

@@ -187,15 +187,19 @@ async function main(): Promise<void> {
         const lastInput =
           (typeof payload.lastUserInput === "string" ? payload.lastUserInput : "") ||
           (typeof payload.last_user_input === "string" ? payload.last_user_input : "");
-        const wsList = [
-          workspaceDir,
+        const explicitWsList = [
           ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : []),
           ...(Array.isArray(payload.workspace_paths) ? payload.workspace_paths : []),
+          ...(Array.isArray(payload.workspaceRoots) ? payload.workspaceRoots : []),
+          ...(Array.isArray(payload.workspace_roots) ? payload.workspace_roots : []),
         ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+        const primaryWorkspace = explicitWsList[0] ?? workspaceDir;
+        const wsList = explicitWsList.length > 0 ? explicitWsList : [workspaceDir];
         await recordActiveConversationContext({
           conversationId: convId.trim(),
           ...(lastInput.trim() ? { lastUserInput: lastInput.trim() } : {}),
           cwd: workspaceDir,
+          primaryWorkspace,
           workspacePaths: wsList,
           env: process.env,
         }).catch(() => {});
