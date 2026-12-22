@@ -9,11 +9,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Review previews all pending edits to each selected file before Accept. Batch acceptance skips changed files and reports them separately.
+- Review lists, copies and sends comments for the selected turn or conversation. Sent comments and comments on resolved edits are archived with links to their original snapshots.
 - Each new reply’s **Review** link opens and pins that turn’s diff, including edits made before and after clarifying questions. Reverting a file or hunk preserves changes from earlier turns. The panel and older links without a batch ID still default to the latest turn with edits.
 - The turn-end file list now starts collapsed, shows linked filenames, directories and exact line counts when available, and opens the agy-fast side panel only when you click **Review**.
 
 ### Fixed
 
+- Revert preserves accepted edits, stops at intervening writes and refuses stale previews. Native edits require a matching pre-write snapshot for undo. Hunk reverts preserve mixed line endings.
+- Pending files remain reachable after history trimming and cleanup, including files with missing batch records in older stores.
+- The MCP configuration now uses the host-provided `PLUGIN_DATA` environment variable without redeclaring it.
 - `apply_edits` now returns per-file additions and deletions plus exact batch totals in both text and structured results. The turn summary uses the current reply's edits and keeps counts for widely separated changes.
 - Review no longer flashes every two seconds when the current conversation has no tracked edits. Returning to the tab checks for changes, and updates to the same diff preserve the scroll position.
 

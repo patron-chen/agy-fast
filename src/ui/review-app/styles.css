@@ -475,6 +475,53 @@ body.is-resizing-pane * {
 .stat-del { color: var(--err); }
 
 /* Diff Pane */
+.preview-actions,
+.tray-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preview-actions {
+  justify-content: flex-end;
+  padding: 10px;
+  border-top: 1px solid var(--bd-1);
+}
+
+.preview-file {
+  border: 1px solid var(--bd-1);
+  margin-bottom: 10px;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.preview-file summary {
+  background: var(--bg-2);
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.preview-lines {
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.preview-lines > div {
+  padding-inline: 10px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.preview-header { color: var(--accent); background: var(--accent-bg); }
+.preview-add { background: var(--ok-bg); }
+.preview-del { background: var(--err-bg); }
+.tray-comment-body { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.tray-comment-body > div:last-child, .tray-comment-body code { white-space: pre-wrap; }
+.tray-comment-source { color: var(--fg-2); font-size: 11px; }
+.tray-comment-body code { color: var(--fg-2); }
+
 .diff-pane {
   flex: 1;
   display: flex;

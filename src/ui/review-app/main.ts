@@ -98,6 +98,11 @@ interface ConversationSummary extends ReviewSummary
 interface ReviewComment
 {
   id: string;
+  conversationId?: string;
+  turnId?: string;
+  batchId?: string;
+  afterBlob?: string;
+  archived?: "sent" | "accepted" | "reverted" | "legacy";
   relPath: string;
   side: "new" | "old" | "file";
   line: number | null;
@@ -148,6 +153,15 @@ interface FileDiffResult
   conversationId?: string;
   turnId?: string;
   isLiveLatest?: boolean;
+  version: string;
+  commentId?: string;
+  limited?: boolean;
+  otherSources?: boolean;
+  multipleTurns?: boolean;
+  incompleteHistory?: boolean;
+  interveningEdits?: boolean;
+  beforeUnknown?: boolean;
+  revertBlocked?: string;
   status: "pending" | "accepted" | "reverted";
   reviewed: boolean;
   created: boolean;
@@ -167,6 +181,7 @@ interface FileDiffResult
 
 interface CommentDraft
 {
+  version: string;
   id?: string;
   relPath: string;
   side: "new" | "old" | "file";
@@ -196,7 +211,8 @@ interface UiState
   activeDiff: FileDiffResult | null;
   diffLoading: boolean;
   toast: { kind: "info" | "ok" | "warn" | "err"; text: string } | null;
-  pendingRevertConflict: { relPath: string; message: string } | null;
+  acceptPreview: { workspaceId: string; conversationId?: string; turnId?: string; files: FileDiffResult[] } | null;
+  historyView: "current" | "detached" | null;
   armedAction: string | null; // Two-click safety confirmation key
   commentDraft: CommentDraft | null;
   trayExpanded: boolean;
@@ -248,7 +264,8 @@ const state: UiState = {
   activeDiff: null,
   diffLoading: false,
   toast: null,
-  pendingRevertConflict: null,
+  acceptPreview: null,
+  historyView: null,
   armedAction: null,
   commentDraft: null,
   trayExpanded: false,
@@ -550,7 +567,6 @@ async function loadWorkspaceState(
     workspaceId,
   });
   state.workspaceState = data?.state ?? null;
-  state.pendingRevertConflict = null;
 
   if (!state.workspaceState)
   {
@@ -566,7 +582,7 @@ async function loadWorkspaceState(
   if (idx >= 0)
   {
     state.workspaces[idx]!.pendingCount = pendingCount;
-    state.workspaces[idx]!.commentCount = state.workspaceState.comments.length;
+    state.workspaces[idx]!.commentCount = state.workspaceState.comments.filter((c) => !c.archived).length;
   }
 
   const convList = state.workspaceState.conversations ?? [];
@@ -575,7 +591,11 @@ async function loadWorkspaceState(
   {
     nextConvId = convList[0]?.conversationId ?? null;
   }
-  if (nextConvId !== state.activeConversationId) state.pinnedTurnId = null;
+  if (nextConvId !== state.activeConversationId)
+  {
+    state.pinnedTurnId = null;
+    state.historyView = null;
+  }
   state.activeConversationId = nextConvId;
   const turns = getActiveConversation()?.turns ?? [];
   if (state.pinnedTurnId && (state.pinnedTurnId === "all"
@@ -604,7 +624,7 @@ async function loadWorkspaceState(
   await loadSelectedDiff();
 }
 
-async function loadSelectedDiff(): Promise<void>
+async function loadSelectedDiff(commentId?: string): Promise<void>
 {
   const { activeWorkspaceId: workspaceId, selectedRelPath: relPath, activeDiff } = state;
   if (!workspaceId || !relPath)
@@ -621,20 +641,24 @@ async function loadSelectedDiff(): Promise<void>
   const sameDiff =
     activeDiff?.workspaceId === workspaceId &&
     activeDiff.relPath === relPath &&
-    activeDiff.mode === mode &&
+    activeDiff.mode === mode && activeDiff.commentId === commentId &&
     activeDiff.conversationId === conversationId &&
     activeDiff.turnId === turnId;
   if (!sameDiff)
   {
-    state.pendingRevertConflict = null;
+    state.acceptPreview = null;
+    state.commentDraft = null;
     clearArmedAction();
     state.diffLoading = true;
     render();
   }
 
   const data = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", {
-    workspaceId, relPath, mode, conversationId, turnId, contextLines: 3,
+    workspaceId, relPath, mode, conversationId, turnId, commentId, contextLines: 3,
   });
+  if (workspaceId !== state.activeWorkspaceId || relPath !== state.selectedRelPath ||
+      conversationId !== selectedScope().conversationId || turnId !== selectedScope().turnId) return;
+  if (data?.diff?.version !== activeDiff?.version) clearArmedAction();
   state.activeDiff = data?.diff ?? null;
   state.diffLoading = false;
   render(sameDiff);
@@ -683,52 +707,113 @@ async function handleToggleReviewed(relPath: string, reviewed: boolean): Promise
   }
 }
 
-async function handleAccept(relPaths?: string[]): Promise<void>
+async function handleAccept(relPaths: string[]): Promise<void>
 {
-  if (!state.activeWorkspaceId) return;
-  const res = await callServer<{ ok: boolean; acceptedCount: number }>("review_accept", {
-    workspaceId: state.activeWorkspaceId,
-    ...selectedScope(),
-    ...(relPaths ? { relPaths } : {}),
-  });
-  if (res?.ok)
+  const workspaceId = state.activeWorkspaceId;
+  if (!workspaceId) return;
+  const scope = selectedScope();
+  const files: FileDiffResult[] = [];
+  for (const relPath of relPaths)
   {
-    setToast("ok", `已确认 ${res.acceptedCount} 个文件，基线已推进。`);
-    await loadWorkspaces(state.activeWorkspaceId);
+    // A turn is a file selector. Accept always confirms that file's full pending diff.
+    const result = await callServer<{ diff: FileDiffResult | null }>("review_get_diff", {
+      workspaceId, relPath, ...scope, mode: "cumulative",
+    });
+    if (!result?.diff)
+    {
+      setToast("warn", "无法读取待审差异，请刷新后重试。");
+      return;
+    }
+    files.push(result.diff);
   }
+  const active = selectedScope();
+  if (workspaceId !== state.activeWorkspaceId || active.conversationId !== scope.conversationId ||
+      active.turnId !== scope.turnId) return;
+  clearArmedAction();
+  state.acceptPreview = { workspaceId, ...scope, files };
+  render();
 }
 
-async function handleRevertFile(relPath: string, force = false): Promise<void>
+async function confirmAccept(): Promise<void>
 {
-  if (!state.activeWorkspaceId) return;
-  clearArmedAction();
+  const preview = state.acceptPreview;
+  if (!preview) return;
+  state.acceptPreview = null;
+  const { files, ...scope } = preview;
   const res = await callServer<{
-    ok: boolean;
-    conflict?: boolean;
-    message: string;
-  }>("review_revert_file", {
-    workspaceId: state.activeWorkspaceId,
-    ...selectedScope(),
-    relPath,
-    force,
+    ok: boolean; acceptedCount: number; accepted: string[]; skipped: Array<{ relPath: string; reason: string }>;
+  }>("review_accept", {
+    ...scope,
+    relPaths: files.map((f) => f.relPath),
+    versions: Object.fromEntries(files.map((f) => [f.relPath, f.version])),
   });
-  if (!res) return;
-  if (res.conflict)
+  if (!res?.ok)
   {
-    state.pendingRevertConflict = { relPath, message: res.message };
-    render();
+    setToast("err", "未能确认修改，请重新预览。");
     return;
   }
-  if (res.ok)
+  await loadWorkspaces(preview.workspaceId);
+  const accepted = res.accepted.length ? "（" + res.accepted.join("、") + "）" : "";
+  const details = res.skipped.map((f) => f.relPath + "（" + f.reason + "）").join("、");
+  setToast(res.skipped.length ? "warn" : "ok",
+    `已接受 ${res.acceptedCount} 个文件${accepted}` + (details ? `，跳过 ${res.skipped.length} 个，请重新审阅：${details}` : "。"),
+    details ? 12000 : 5000);
+}
+
+function renderAcceptPreview(files: FileDiffResult[]): string
+{
+  const items = files.map((diff) =>
   {
-    state.pendingRevertConflict = null;
-    setToast("ok", res.message);
-    await loadWorkspaces(state.activeWorkspaceId);
-  }
-  else
-  {
-    setToast("err", res.message);
-  }
+    const notices = [
+      diff.multipleTurns && "包含多个轮次的待审修改",
+      diff.otherSources && "包含其他会话的修改",
+      diff.incompleteHistory && "部分历史已清理，按待审基线预览",
+      (diff.externallyModified || diff.interveningEdits) && "包含外部修改或未追踪的内容变化",
+      diff.beforeUnknown && "缺少改前快照，仅显示当前内容",
+      !diff.isLiveLatest && "范围已变化，将跳过",
+      diff.deletedOnDisk && "磁盘文件不可用，将跳过",
+      diff.truncated && "大文件按整块展示",
+    ].filter(Boolean).join(" · ");
+    const rows = diff.hunks.map((h) =>
+    {
+      const lines = h.lines.map((l) =>
+      {
+        const sign = l.type === "add" ? "+" : l.type === "del" ? "-" : " ";
+        return `<div class="preview-${l.type}">${sign} ${escapeHtml(l.content)}</div>`;
+      });
+      return `<div class="preview-header">${escapeHtml(h.header)}</div>${lines.join("")}`;
+    }).join("");
+    const empty = diff.isBinary ? "二进制内容" : diff.unchanged ? "内容一致" : "无文本行差异";
+    return `<details open class="preview-file">
+      <summary>${escapeHtml(diff.relPath)} <span>+${diff.addedLines} −${diff.deletedLines}</span></summary>
+      ${notices ? `<div class="conflict-box">${notices}</div>` : ""}
+      <div class="preview-lines">${rows || empty}</div></details>`;
+  });
+  return `<div class="diff-pane">
+    <div class="diff-header">
+      <strong>确认接受 · ${files.length} 个文件</strong>
+      <span>以下为每个文件的全部待审修改，可能包含之前的轮次。确认后将更新撤销基准。</span>
+    </div>
+    <div class="diff-scroll">${items.join("")}</div>
+    <div class="preview-actions">
+      <button class="btn" data-action="cancel-accept">取消</button>
+      <button class="btn btn-ok" data-action="confirm-accept">确认接受全部预览</button>
+    </div>
+  </div>`;
+}
+
+async function handleRevertFile(): Promise<void>
+{
+  const diff = state.activeDiff;
+  if (!diff || diff.revertBlocked) return;
+  clearArmedAction();
+  const res = await callServer<{ ok: boolean; message: string }>("review_revert_file", {
+    workspaceId: diff.workspaceId, relPath: diff.relPath,
+    conversationId: diff.conversationId, turnId: diff.turnId, expectedVersion: diff.version,
+  });
+  if (!res) return;
+  await loadWorkspaces(diff.workspaceId);
+  setToast(res.ok ? "ok" : "warn", res.message);
 }
 
 async function handleRevertHunk(hunkIndex: number, expectedHeader: string): Promise<void>
@@ -744,6 +829,7 @@ async function handleRevertHunk(hunkIndex: number, expectedHeader: string): Prom
     relPath: state.selectedRelPath,
     hunkIndex,
     expectedHeader,
+    expectedVersion: state.activeDiff?.version,
     ...selectedScope(),
     contextLines: 3,
   });
@@ -772,6 +858,8 @@ async function handleSaveComment(): Promise<void>
   }
   const res = await callServer<{ ok: boolean; message?: string }>("review_comment_upsert", {
     workspaceId: state.activeWorkspaceId,
+    ...selectedScope(),
+    expectedVersion: draft.version,
     ...(draft.id ? { id: draft.id } : {}),
     relPath: draft.relPath,
     side: draft.side,
@@ -791,26 +879,45 @@ async function handleSaveComment(): Promise<void>
   }
 }
 
-async function handleDeleteComment(commentId?: string, clearAll = false): Promise<void>
+function scopedComments(history = false): ReviewComment[]
 {
-  if (!state.activeWorkspaceId) return;
-  const res = await callServer<{ ok: boolean }>("review_comment_delete", {
-    workspaceId: state.activeWorkspaceId,
-    ...(commentId ? { commentId } : {}),
-    ...(clearAll ? { clearAll: true } : {}),
-  });
-  if (res?.ok)
+  const { conversationId, turnId } = selectedScope();
+  return (state.workspaceState?.comments ?? []).filter((c) =>
   {
-    await loadWorkspaceState(state.activeWorkspaceId, state.selectedRelPath ?? undefined);
-  }
+    if (Boolean(c.archived) !== history) return false;
+    if (!c.conversationId || c.conversationId !== conversationId) return false;
+    return !turnId || c.turnId === turnId;
+  });
 }
 
-function buildFormattedCommentsMarkdown(): string
+// Unowned notes and notes from cleaned records have their own manual history view.
+function detachedHistory(): ReviewComment[]
+{
+  const conversations = state.workspaceState?.conversations ?? [];
+  return (state.workspaceState?.comments ?? []).filter((c) => c.archived &&
+    !conversations.some((conv) => conv.conversationId === c.conversationId &&
+      conv.turns.some((turn) => turn.turnId === c.turnId)));
+}
+
+async function updateComments(commentIds: string[], archiveSent = false, workspaceId = state.activeWorkspaceId): Promise<boolean>
+{
+  if (!workspaceId || !commentIds.length) return false;
+  const res = await callServer<{ ok: boolean }>("review_comment_delete", {
+    workspaceId, commentIds, archiveSent,
+  });
+  if (res?.ok && workspaceId === state.activeWorkspaceId)
+  {
+    await loadWorkspaceState(workspaceId, state.selectedRelPath ?? undefined);
+  }
+  return res?.ok === true;
+}
+
+function buildFormattedCommentsMarkdown(comments = scopedComments()): string
 {
   const ws = state.workspaceState;
-  if (!ws || ws.comments.length === 0) return "";
+  if (!ws || !comments.length) return "";
   const grouped = new Map<string, ReviewComment[]>();
-  for (const c of ws.comments)
+  for (const c of comments)
   {
     const list = grouped.get(c.relPath) ?? [];
     list.push(c);
@@ -846,15 +953,26 @@ function buildFormattedCommentsMarkdown(): string
 async function handleSendCommentsToAi(): Promise<void>
 {
   if (!app) return;
-  const text = buildFormattedCommentsMarkdown();
+  const comments = scopedComments();
+  const workspaceId = state.activeWorkspaceId;
+  const text = buildFormattedCommentsMarkdown(comments);
   if (!text) return;
   try
   {
-    await app.sendMessage({
+    const result = await app.sendMessage({
       role: "user",
       content: [{ type: "text", text }],
     });
-    await handleDeleteComment(undefined, true);
+    if (result.isError)
+    {
+      setToast("err", "宿主未能发送批注，已保留待发状态。");
+      return;
+    }
+    if (!await updateComments(comments.map((c) => c.id), true, workspaceId))
+    {
+      setToast("warn", "批注已发送，但归档失败，请勿重复发送。");
+      return;
+    }
     state.trayExpanded = false;
     setToast("ok", "Review 批注已发送到当前对话。");
   }
@@ -868,7 +986,7 @@ async function handleAttachCommentsToContext(): Promise<void>
 {
   if (!app) return;
   const text = buildFormattedCommentsMarkdown();
-  const count = state.workspaceState?.comments.length ?? 0;
+  const count = scopedComments().length;
   if (!text || count === 0) return;
   try
   {
@@ -893,9 +1011,9 @@ async function handleAttachCommentsToContext(): Promise<void>
   }
 }
 
-async function handleCopyComments(): Promise<void>
+async function handleCopyComments(comments = scopedComments()): Promise<void>
 {
-  const text = buildFormattedCommentsMarkdown();
+  const text = buildFormattedCommentsMarkdown(comments);
   if (!text) return;
   try
   {
@@ -931,11 +1049,11 @@ function renderCommentCard(c: ReviewComment): string
         ? `原 L${c.line}`
         : `L${c.line}`;
   return `
-    <div class="comment-card">
+    <div class="comment-card" id="review-comment-${escapeHtml(c.id)}">
       <div class="comment-card-header">
         <span><strong>${escapeHtml(loc)}</strong> · ${formatTimeShort(c.updatedAt)}</span>
         <span style="display:inline-flex;gap:4px;">
-          <button class="btn btn-xs" data-action="edit-comment" data-id="${escapeHtml(c.id)}">编辑</button>
+          ${c.archived ? "" : `<button class="btn btn-xs" data-action="edit-comment" data-id="${escapeHtml(c.id)}">编辑</button>`}
           <button class="btn btn-xs btn-danger" data-action="delete-comment" data-id="${escapeHtml(c.id)}">删除</button>
         </span>
       </div>
@@ -975,7 +1093,7 @@ function renderUnifiedHunk(hunk: DiffHunk, diff: FileDiffResult): string
   const canRevertHunk =
     (diff.mode === "cumulative" || (diff.mode === "conversation" && Boolean(diff.isLiveLatest))) &&
     diff.status === "pending" &&
-    !diff.truncated;
+    !diff.truncated && !diff.created && !diff.revertBlocked;
   const armKey = `revert-hunk:${diff.relPath}:${hunk.index}`;
   const isArmed = state.armedAction === armKey;
 
@@ -1011,7 +1129,7 @@ function renderUnifiedHunk(hunk: DiffHunk, diff: FileDiffResult): string
         <td class="gutter">${line.newLine ?? ""}</td>
         <td class="gutter-action">
           ${
-            commentLine !== null
+            !diff.commentId && commentLine !== null
               ? `<button class="add-comment-btn" title="在此行添加 Review 批注" data-action="open-comment" data-side="${commentSide}" data-line="${commentLine}" data-snippet="${escapeHtml(line.content)}">+</button>`
               : ""
           }
@@ -1093,7 +1211,7 @@ function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
   const canRevertHunk =
     (diff.mode === "cumulative" || (diff.mode === "conversation" && Boolean(diff.isLiveLatest))) &&
     diff.status === "pending" &&
-    !diff.truncated;
+    !diff.truncated && !diff.created && !diff.revertBlocked;
   const armKey = `revert-hunk:${diff.relPath}:${hunk.index}`;
   const isArmed = state.armedAction === armKey;
 
@@ -1147,7 +1265,7 @@ function renderSplitHunk(hunk: DiffHunk, diff: FileDiffResult): string
         <td class="gutter split-divider ${rightCls}">${rightLine ?? ""}</td>
         <td class="gutter-action ${rightCls}">
           ${
-            rightLine !== null
+            !diff.commentId && rightLine !== null
               ? `<button class="add-comment-btn" title="在新行添加批注" data-action="open-comment" data-side="new" data-line="${rightLine}" data-snippet="${escapeHtml(pair.right?.content ?? "")}">+</button>`
               : ""
           }
@@ -1225,18 +1343,9 @@ function renderDiffPane(): string
   const revertArmKey = `revert-file:${diff.relPath}`;
   const isRevertArmed = state.armedAction === revertArmKey;
 
-  const conflictBanner =
-    state.pendingRevertConflict && state.pendingRevertConflict.relPath === diff.relPath
-      ? `
-        <div class="conflict-box">
-          <span>⚠ ${escapeHtml(state.pendingRevertConflict.message)}</span>
-          <span style="display:inline-flex;gap:5px;">
-            <button class="btn btn-xs btn-danger" data-action="force-revert-file">强制覆盖 Revert</button>
-            <button class="btn btn-xs" data-action="dismiss-conflict">取消</button>
-          </span>
-        </div>
-      `
-      : "";
+  const message = diff.isLiveLatest && (diff.revertBlocked ||
+    (diff.limited ? "仅展示最近连续的修改。撤销会保留更早的修改。" : ""));
+  const conflictBanner = message ? `<div class="conflict-box">${escapeHtml(message)}</div>` : "";
 
   const statusBadges: string[] = [];
   const historical = diff.mode === "conversation" && diff.isLiveLatest === false;
@@ -1260,7 +1369,7 @@ function renderDiffPane(): string
 
   if (diff.isBinary)
   {
-    bodyHtml += `<div class="empty-state"><div class="empty-title">二进制文件</div><div class="empty-sub">不支持文本 Diff 展示，可使用右上角 Revert 恢复到改前快照。</div></div>`;
+    bodyHtml += `<div class="empty-state"><div class="empty-title">二进制文件</div><div class="empty-sub">不支持文本 Diff 展示。</div></div>`;
   }
   else if (diff.unchanged)
   {
@@ -1268,7 +1377,7 @@ function renderDiffPane(): string
   }
   else if (diff.hunks.length === 0)
   {
-    bodyHtml += `<div class="empty-state"><div class="empty-title">无可展示的变更块</div></div>`;
+    bodyHtml += `<div class="empty-state"><div class="empty-title">仅有换行、编码或文件状态差异</div></div>`;
   }
   else
   {
@@ -1306,13 +1415,15 @@ function renderDiffPane(): string
               ? `<button class="btn btn-xs" data-action="open-original" data-abs-path="${escapeHtml(diff.absPath)}">打开原文件</button>`
               : ""
           }
-          <button class="btn btn-xs" data-action="open-file-comment">+ 文件批注</button>
+          ${diff.commentId
+            ? '<button class="btn btn-xs" data-action="return-diff">返回审阅</button>'
+            : '<button class="btn btn-xs" data-action="open-file-comment">+ 文件批注</button>'}
           ${
             diff.status === "pending" && !historical
               ? `
                 <button class="btn btn-xs" data-action="toggle-reviewed-active">${diff.reviewed ? "取消已审" : "标记已审"}</button>
                 <button class="btn btn-xs btn-ok" data-action="accept-active">Accept</button>
-                <button class="btn btn-xs btn-danger" data-action="revert-file">${isRevertArmed ? (diff.turnId ? "确认撤销本轮修改？" : "确认撤销整个文件？") : (diff.turnId ? "Revert 本轮" : "Revert 文件")}</button>
+                <button class="btn btn-xs btn-danger" data-action="revert-file" ${diff.revertBlocked ? "disabled" : ""}>${isRevertArmed ? (diff.created ? "确认删除新建文件？" : "确认撤销所示修改？") : (diff.limited ? "撤销最近连续修改" : diff.turnId ? "Revert 本轮" : "Revert 文件")}</button>
               `
               : ""
           }
@@ -1326,56 +1437,67 @@ function renderDiffPane(): string
 
 function renderReviewTray(): string
 {
-  const ws = state.workspaceState;
-  const comments = ws?.comments ?? [];
-  if (comments.length === 0) return "";
-
-  const listHtml = state.trayExpanded
-    ? `
-      <div class="review-tray-list">
-        ${comments
-          .map((c) =>
-          {
-            const loc = c.side === "file" || c.line === null ? "文件" : `L${c.line}`;
-            return `
-              <div class="tray-comment-item" data-action="jump-comment" data-rel-path="${escapeHtml(c.relPath)}">
-                <div style="min-width:0;flex:1;">
-                  <div style="font-size:11px;color:var(--fg-2);font-family:var(--font-mono);">${escapeHtml(c.relPath)} · ${escapeHtml(loc)}</div>
-                  <div style="font-size:12px;white-space:pre-wrap;word-break:break-word;">${escapeHtml(c.body)}</div>
-                </div>
-                <button class="btn btn-xs btn-danger" data-action="delete-comment" data-id="${escapeHtml(c.id)}">删</button>
-              </div>
-            `;
-          })
-          .join("")}
+  const pending = scopedComments();
+  const history = scopedComments(true);
+  const detached = detachedHistory();
+  const current = state.historyView === "current" && history.length > 0;
+  const orphaned = state.historyView === "detached" && detached.length > 0;
+  if (!pending.length && !history.length && !detached.length) return "";
+  const labels = { accepted: "已接受", reverted: "已撤销", sent: "已发送", legacy: "原版本不可用" };
+  const rows = (items: ReviewComment[]) => items.map((c) =>
+  {
+    const loc = c.side === "file" || c.line === null ? "文件" : (c.side === "old" ? "原 L" : "L") + c.line;
+    const id = escapeHtml(c.id);
+    const label = c.archived ? labels[c.archived] : "待发送";
+    return `<div class="tray-comment-item" data-action="jump-comment" data-id="${id}">
+      <div class="tray-comment-body">
+        <div class="tray-comment-source">${escapeHtml(c.relPath)} · ${loc} · ${label}</div>
+        ${c.snippet ? `<code>${escapeHtml(c.snippet)}</code>` : ""}
+        <div>${escapeHtml(c.body)}</div>
       </div>
-    `
-    : "";
+      ${c.archived ? `<button class="btn btn-xs" data-action="copy-comment" data-id="${id}">复制</button>` : ""}
+      <button class="btn btn-xs btn-danger" data-action="delete-comment" data-id="${id}">删除</button>
+    </div>`;
+  }).join("");
 
-  return `
-    <div class="review-tray">
-      <div class="review-tray-bar">
-        <button class="btn btn-xs" data-action="toggle-tray">
-          ${state.trayExpanded ? "▾" : "▸"} 待发 Review 批注 (${comments.length})
-        </button>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;">
-          ${
-            state.canSendMessage
-              ? `<button class="btn btn-xs btn-primary" data-action="send-comments">发送给 AI 修改</button>`
-              : ""
-          }
-          ${
-            state.canUpdateContext
-              ? `<button class="btn btn-xs" data-action="attach-comments">附到输入框</button>`
-              : ""
-          }
-          <button class="btn btn-xs" data-action="copy-comments">复制</button>
-          <button class="btn btn-xs btn-danger" data-action="clear-comments">清空</button>
-        </div>
-      </div>
-      ${listHtml}
+  return `<div class="review-tray">
+    <div class="review-tray-bar">
+      <button class="btn btn-xs" data-action="toggle-tray">${state.trayExpanded ? "▾" : "▸"} 待发批注 (${pending.length})</button>
+      ${history.length ? `<button class="btn btn-xs" data-action="toggle-history">${current ? "▾" : "▸"} 历史 (${history.length})</button>` : ""}
+      ${detached.length ? `<button class="btn btn-xs" data-action="toggle-detached">${orphaned ? "▾" : "▸"} 未关联历史 (${detached.length})</button>` : ""}
+      ${pending.length && !current && !orphaned ? `
+      <div class="tray-actions">
+        ${state.canSendMessage ? '<button class="btn btn-xs btn-primary" data-action="send-comments">发送给 AI 修改</button>' : ""}
+        ${state.canUpdateContext ? '<button class="btn btn-xs" data-action="attach-comments">附到输入框</button>' : ""}
+        <button class="btn btn-xs" data-action="copy-comments">复制</button>
+        <button class="btn btn-xs btn-danger" data-action="clear-comments">清空当前待发</button>
+      </div>` : ""}
     </div>
-  `;
+    ${state.trayExpanded || current || orphaned ? `<div class="review-tray-list">${rows(current ? history : orphaned ? detached : pending)}</div>` : ""}
+  </div>`;
+}
+
+async function jumpToComment(c: ReviewComment): Promise<void>
+{
+  if (!c.afterBlob || c.archived === "legacy")
+  {
+    setToast("info", "原版本已不可用，可查看或复制保存的片段。");
+    return;
+  }
+  state.selectedRelPath = c.relPath;
+  state.fileFilter = "all";
+  if (c.turnId && getActiveConversation()?.turns.some((t) => t.turnId === c.turnId))
+  {
+    state.pinnedTurnId = c.turnId;
+    userPinnedConversation = true;
+  }
+  await loadSelectedDiff(c.id);
+  if (!state.activeDiff)
+  {
+    setToast("warn", "原版本已清理，仍可查看保存的批注和片段。");
+    return;
+  }
+  document.getElementById("review-comment-" + c.id)?.scrollIntoView({ block: "center" });
 }
 
 function renderWorkspaceOptions(): string
@@ -1399,6 +1521,12 @@ function render(preserveScroll = false): void
       <div class="empty-sub">这条 Review 链接对应的记录可能已清理。</div>
       <button class="btn" data-action="open-latest">查看最新修改</button>
     </div>`;
+    return;
+  }
+
+  if (state.acceptPreview)
+  {
+    root.innerHTML = renderAcceptPreview(state.acceptPreview.files);
     return;
   }
 
@@ -1640,6 +1768,7 @@ function bindGlobalEvents(): void
     }
     if (target.id === "conversation-select" || target.id === "turn-select")
     {
+      state.historyView = null;
       const value = (target as HTMLSelectElement).value;
       if (!value) return;
       if (target.id === "conversation-select")
@@ -1693,6 +1822,13 @@ function bindGlobalEvents(): void
       case "refresh":
         void loadWorkspaces();
         break;
+      case "cancel-accept":
+        state.acceptPreview = null;
+        render();
+        break;
+      case "confirm-accept":
+        void confirmAccept();
+        break;
       case "accept-scope":
       {
         const conv = getConversationScope();
@@ -1735,7 +1871,7 @@ function bindGlobalEvents(): void
         if (relPath)
         {
           state.selectedRelPath = relPath;
-          state.pendingRevertConflict = null;
+          state.acceptPreview = null;
           clearArmedAction();
           render();
           void loadSelectedDiff();
@@ -1780,7 +1916,7 @@ function bindGlobalEvents(): void
         const armKey = `revert-file:${state.activeDiff.relPath}`;
         if (state.armedAction === armKey)
         {
-          void handleRevertFile(state.activeDiff.relPath, false);
+          void handleRevertFile();
         }
         else
         {
@@ -1788,18 +1924,6 @@ function bindGlobalEvents(): void
         }
         break;
       }
-      case "force-revert-file":
-      {
-        if (state.pendingRevertConflict)
-        {
-          void handleRevertFile(state.pendingRevertConflict.relPath, true);
-        }
-        break;
-      }
-      case "dismiss-conflict":
-        state.pendingRevertConflict = null;
-        render();
-        break;
       case "revert-hunk":
       {
         if (!state.activeDiff) break;
@@ -1823,6 +1947,7 @@ function bindGlobalEvents(): void
         const line = Number(target.getAttribute("data-line"));
         const snippet = target.getAttribute("data-snippet") ?? "";
         state.commentDraft = {
+          version: state.activeDiff.version,
           relPath: state.activeDiff.relPath,
           side,
           line: Number.isFinite(line) ? line : null,
@@ -1836,6 +1961,7 @@ function bindGlobalEvents(): void
       {
         if (!state.activeDiff) break;
         state.commentDraft = {
+          version: state.activeDiff.version,
           relPath: state.activeDiff.relPath,
           side: "file",
           line: null,
@@ -1854,6 +1980,7 @@ function bindGlobalEvents(): void
         {
           state.commentDraft = {
             id: existing.id,
+            version: state.activeDiff?.version ?? "",
             relPath: existing.relPath,
             side: existing.side,
             line: existing.line,
@@ -1868,7 +1995,7 @@ function bindGlobalEvents(): void
       {
         ev.stopPropagation();
         const id = target.getAttribute("data-id");
-        if (id) void handleDeleteComment(id, false);
+        if (id) void updateComments([id]);
         break;
       }
       case "save-comment":
@@ -1879,41 +2006,28 @@ function bindGlobalEvents(): void
         render();
         break;
       case "toggle-tray":
+        state.historyView = null;
         state.trayExpanded = !state.trayExpanded;
         render();
         break;
+      case "toggle-history":
+      case "toggle-detached":
+        state.trayExpanded = false;
+        if (action === "toggle-history") state.historyView = state.historyView === "current" ? null : "current";
+        else state.historyView = state.historyView === "detached" ? null : "detached";
+        render();
+        break;
+      case "return-diff":
+        void loadSelectedDiff();
+        break;
+      case "copy-comment":
       case "jump-comment":
       {
-        const relPath = target.getAttribute("data-rel-path");
-        if (relPath)
-        {
-          const currentConv = getActiveConversation();
-          const currentTurn = getActiveTurn();
-          if (currentTurn && !currentTurn.files.some((f) => f.relPath === relPath))
-          {
-            if (currentConv?.files.some((f) => f.relPath === relPath))
-            {
-              state.pinnedTurnId = "all";
-              userPinnedConversation = true;
-            }
-            else
-            {
-              const ownerConv = state.workspaceState?.conversations.find((c) =>
-                c.files.some((f) => f.relPath === relPath),
-              );
-              if (ownerConv)
-              {
-                state.activeConversationId = ownerConv.conversationId;
-                state.pinnedTurnId = ownerConv.turns.length > 1 ? "all" : null;
-                userPinnedConversation = true;
-              }
-            }
-          }
-          state.fileFilter = "all";
-          state.selectedRelPath = relPath;
-          render();
-          void loadSelectedDiff();
-        }
+        const id = target.getAttribute("data-id");
+        const c = state.workspaceState?.comments.find((item) => item.id === id);
+        if (!c) break;
+        if (action === "copy-comment") void handleCopyComments([c]);
+        else void jumpToComment(c);
         break;
       }
       case "send-comments":
@@ -1926,7 +2040,7 @@ function bindGlobalEvents(): void
         void handleCopyComments();
         break;
       case "clear-comments":
-        void handleDeleteComment(undefined, true);
+        void updateComments(scopedComments().map((c) => c.id));
         break;
       case "dismiss-toast":
         state.toast = null;
@@ -2153,7 +2267,7 @@ async function openSidecarReview(target: "link" | "latest"): Promise<void>
   state.pinnedTurnId = ctx.turnId ?? null;
   state.selectedRelPath = null;
   state.activeDiff = null;
-  state.pendingRevertConflict = null;
+  state.acceptPreview = null;
   clearArmedAction();
   if (missingReviewLink)
   {
@@ -2169,7 +2283,7 @@ async function openSidecarReview(target: "link" | "latest"): Promise<void>
  */
 async function syncLatestSilently(): Promise<void>
 {
-  if (document.hidden || syncInFlight || isResizingPane || !state.connected || state.commentDraft) return;
+  if (document.hidden || syncInFlight || isResizingPane || !state.connected || state.commentDraft || state.acceptPreview || state.activeDiff?.commentId) return;
   syncInFlight = true;
   try
   {

@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 import {
+  acceptArgs,
   acceptTrackedFiles,
+  commentSelection,
   clearWorkspaceHistory,
   deleteReviewComment,
   findReviewContext,
@@ -95,6 +97,7 @@ async function dispatchReviewMethod(
         workspaceId,
         relPath,
         mode,
+        commentId: typeof args.commentId === "string" ? args.commentId : undefined,
         ...(batchId ? { batchId } : {}),
         ...reviewScopeFromArgs(args),
         contextLines,
@@ -107,11 +110,10 @@ async function dispatchReviewMethod(
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
       const relPath = typeof args.relPath === "string" ? args.relPath : "";
-      const force = Boolean(args.force);
       return (await revertTrackedFile({
         workspaceId,
         relPath,
-        force,
+        expectedVersion: String(args.expectedVersion ?? ""),
         ...reviewScopeFromArgs(args),
         env: process.env,
       })) as unknown as Record<string, unknown>;
@@ -129,6 +131,7 @@ async function dispatchReviewMethod(
         workspaceId,
         relPath,
         hunkIndex,
+        expectedVersion: String(args.expectedVersion ?? ""),
         ...(expectedHeader ? { expectedHeader } : {}),
         ...reviewScopeFromArgs(args),
         contextLines,
@@ -153,15 +156,7 @@ async function dispatchReviewMethod(
     case "review_accept":
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
-      const relPaths = Array.isArray(args.relPaths)
-        ? args.relPaths.filter((p): p is string => typeof p === "string")
-        : undefined;
-      return (await acceptTrackedFiles({
-        workspaceId,
-        ...(relPaths ? { relPaths } : {}),
-        ...reviewScopeFromArgs(args),
-        env: process.env,
-      })) as unknown as Record<string, unknown>;
+      return acceptTrackedFiles({ workspaceId, ...acceptArgs(args), env: process.env });
     }
 
     case "review_comment_upsert":
@@ -176,6 +171,8 @@ async function dispatchReviewMethod(
       const id = typeof args.id === "string" ? args.id : undefined;
       return (await upsertReviewComment({
         workspaceId,
+        ...reviewScopeFromArgs(args),
+        expectedVersion: String(args.expectedVersion ?? ""),
         ...(id ? { id } : {}),
         relPath,
         side,
@@ -190,14 +187,7 @@ async function dispatchReviewMethod(
     case "review_comment_delete":
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
-      const commentId = typeof args.commentId === "string" ? args.commentId : undefined;
-      const clearAll = Boolean(args.clearAll);
-      return (await deleteReviewComment({
-        workspaceId,
-        ...(commentId ? { commentId } : {}),
-        clearAll,
-        env: process.env,
-      })) as unknown as Record<string, unknown>;
+      return deleteReviewComment({ workspaceId, ...commentSelection(args), env: process.env });
     }
 
     case "review_clear_workspace":

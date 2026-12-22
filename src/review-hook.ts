@@ -4,6 +4,7 @@ import {
   finishReviewTurn,
   recordActiveConversationContext,
   recordNativePostEdit,
+  stageNativeEditSnapshot,
 } from "./utils/review-store.js";
 
 interface HookPayload
@@ -255,7 +256,7 @@ function resolveEffectiveWorkspace(
   return "";
 }
 
-async function handlePostToolUse(payload: HookPayload): Promise<void>
+async function handleToolUse(payload: HookPayload, before: boolean): Promise<void>
 {
   const conversationId =
     (typeof payload.conversationId === "string" ? payload.conversationId : "") ||
@@ -287,7 +288,20 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
   ).filter((p): p is string => typeof p === "string" && p.trim().length > 0);
   const payloadCwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : "";
 
-  // Branch A: Native edit_file / write_file unification (PostToolUse-only, no PreToolUse hook).
+  // Only snapshot native writes. An empty response leaves permission decisions with the host.
+  if (before)
+  {
+    if (NATIVE_WRITE_TOOLS.has(toolName) && toolCallId)
+    {
+      await stageNativeEditSnapshot({
+        toolCallId,
+        filePaths: extractNativeTargetPaths(toolArgs, payloadCwd || rawWorkspacePaths[0] || ""),
+      });
+    }
+    writeAndExit("{}\n");
+    return;
+  }
+
   if (NATIVE_WRITE_TOOLS.has(toolName))
   {
     if (payload.error && payload.error.trim())
@@ -308,7 +322,6 @@ async function handlePostToolUse(payload: HookPayload): Promise<void>
         ...(lastUserInput.trim() ? { lastUserInput: lastUserInput.trim() } : {}),
         toolName,
         targetPaths,
-        toolArgs,
         env: process.env,
       });
       reviewUrl = recorded.reviewUrl;
@@ -422,13 +435,13 @@ async function main(): Promise<void>
       writeAndExit("{}\n");
       return;
     }
-    if (eventName && eventName !== "PostToolUse")
+    if (eventName && eventName !== "PostToolUse" && eventName !== "PreToolUse")
     {
       writeAndExit("{}\n");
       return;
     }
 
-    await handlePostToolUse(payload);
+    await handleToolUse(payload, eventName === "PreToolUse");
   }
   catch
   {

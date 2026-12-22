@@ -23,15 +23,22 @@ import {
 } from "../src/ui/review-app/layout.js";
 import {
   acceptTrackedFiles,
+  clearWorkspaceHistory,
+  recordApplyEditsBatch,
+  recordNativePostEdit,
+  stageNativeEditSnapshot,
   bindLatestBatchToConversation,
   buildUnifiedDiffHunks,
   computeWorkspaceId,
   consumeUnreportedConversationSummary,
   deleteReviewComment,
   findReviewContext,
+  finishReviewTurn,
   getFileDiff,
   getWorkspaceStateView,
   listTrackedWorkspaces,
+  pruneStorageIfNeeded,
+  type WorkspaceReviewState,
   recordActiveConversationContext,
   resolveReviewStoreRoot,
   revertTrackedFile,
@@ -80,6 +87,299 @@ describe("agy-fast Review MCP App & Store", () =>
   {
     await fs.rm(tmpWorkspace, { recursive: true, force: true });
     await fs.rm(tmpStoreDir, { recursive: true, force: true });
+  });
+
+  it("keeps the last accepted version, stops at other writers, and rejects stale previews", async () =>
+  {
+    const cwd = path.join(tmpWorkspace, "boundaries");
+    await fs.mkdir(cwd);
+    const workspaceId = computeWorkspaceId(cwd);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "boundaries") };
+    const args = { workspaceId, relPath: "a.ts", conversationId: "A", env };
+    const file = path.join(cwd, args.relPath);
+    const change = async (conversationId: string, before: string | null, afterText: string, relPath = "a.ts") =>
+    {
+      const absPath = path.join(cwd, relPath);
+      await fs.writeFile(absPath, afterText);
+      return recordApplyEditsBatch({
+        workspacePath: cwd, conversationId, summary: "edit", env,
+        writes: [{
+          relPath, absPath, created: before === null, existed: before !== null, originalMode: null,
+          originalBuffer: before === null ? null : Buffer.from(before),
+          newBuffer: Buffer.from(afterText), hunkCount: 1, lineDelta: 0,
+        }],
+      });
+    };
+    const preview = async () => (await getFileDiff({ ...args, mode: "conversation" }))!;
+    await change("A", null, "B\n");
+    const version = (await getFileDiff(args))!.version;
+    assert.equal((await acceptTrackedFiles({ ...args, relPaths: ["a.ts"], versions: { "a.ts": version } })).acceptedCount, 1);
+    await change("A", "B\n", "C\n");
+    const current = await preview();
+    assert.equal(current.created, false);
+    assert.equal((await revertTrackedFile({ ...args, expectedVersion: current.version })).ok, true);
+    assert.equal(await fs.readFile(file, "utf8"), "B\n");
+
+    await change("A", "B\n", "C\n");
+    await change("B", "C\n", "D\n");
+    await change("A", "D\n", "E\n");
+    const last = await preview();
+    const combined = (await getFileDiff(args))!;
+    assert.equal(combined.otherSources, true);
+    assert.equal(combined.multipleTurns, true);
+    assert.deepEqual(last.hunks[0]!.lines.map((l) => l.content), ["D", "E"]);
+    assert.equal(combined.hunks[0]!.lines[0]!.content, "B");
+    await fs.writeFile(file, "F\n");
+    const stale = await revertTrackedHunk({ ...args, expectedVersion: last.version, hunkIndex: 0, expectedHeader: last.hunks[0]!.header });
+    assert.equal(stale.conflict, true);
+    assert.equal(await fs.readFile(file, "utf8"), "F\n");
+    await change("A", "F\n", "G\n");
+    assert.equal((await revertTrackedFile({ ...args, expectedVersion: last.version })).ok, false);
+    assert.equal((await revertTrackedFile({ ...args, expectedVersion: (await preview()).version })).ok, true);
+    assert.equal(await fs.readFile(file, "utf8"), "F\n");
+  });
+
+  it("accepts a selected file across turns, retains snapshots and restores a subsequent native edit to its actual preimage", async () =>
+  {
+    const workspacePath = path.join(tmpWorkspace, "whole-preview");
+    await fs.mkdir(workspacePath);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "whole-preview") };
+    const conversationId = "whole-preview";
+    const relPath = "config.txt";
+    const absPath = path.join(workspacePath, relPath);
+    const scope = { workspaceId: computeWorkspaceId(workspacePath), conversationId, relPath, env };
+    const edit = async (toolCallId: string, text: string) =>
+    {
+      await stageNativeEditSnapshot({ toolCallId, filePaths: [absPath], env });
+      await fs.writeFile(absPath, text);
+      await recordNativePostEdit({
+        ...scope, toolCallId, workspacePath, targetPaths: [absPath], toolName: "edit_file",
+      });
+    };
+    await fs.writeFile(absPath, "timeout=10\nretries=1\n");
+    await edit("first", "timeout=30\nretries=1\n");
+    const first = (await getWorkspaceStateView(scope.workspaceId, env))!.batches[0]!.turnId!;
+    await upsertReviewComment({ ...scope, turnId: first, side: "new", line: 1, body: "timeout" });
+    await finishReviewTurn(conversationId, undefined, env);
+    await edit("second", "timeout=30\nretries=3\n");
+    const turnId = (await getWorkspaceStateView(scope.workspaceId, env))!.batches[0]!.turnId!;
+    assert.notEqual(turnId, first);
+    await upsertReviewComment({ ...scope, turnId, side: "new", line: 2, body: "retries" });
+    await setFileReviewed({ ...scope, turnId, reviewed: true });
+    const local = (await getFileDiff({ ...scope, mode: "conversation", turnId }))!;
+    const full = (await getFileDiff({ ...scope, mode: "cumulative", turnId }))!;
+    assert.equal(local.addedLines, 1);
+    assert.equal(full.addedLines, 2);
+    assert.equal(full.multipleTurns, true);
+    const accept = (version: string) => acceptTrackedFiles({ ...scope, turnId, relPaths: [relPath], versions: { [relPath]: version } });
+    assert.equal((await accept(local.version)).acceptedCount, 0);
+    assert.deepEqual((await accept(full.version)).accepted, [relPath]);
+    const historical = (await getFileDiff({ ...scope, mode: "conversation", turnId: first }))!;
+    assert.equal(historical.isLiveLatest, false);
+    assert.equal(historical.hunks[0]!.lines.at(-1)!.content, "retries=1");
+    const notes = (await getWorkspaceStateView(scope.workspaceId, env))!.comments;
+    assert.deepEqual(notes.map((c) => c.archived), ["accepted", "accepted"]);
+    await fs.writeFile(absPath, "manual change\n");
+    await edit("third", "tool change\n");
+    const next = (await getFileDiff({ ...scope, mode: "conversation" }))!;
+    assert.equal((await revertTrackedFile({ ...scope, expectedVersion: next.version })).ok, true);
+    assert.equal(await fs.readFile(absPath, "utf8"), "manual change\n");
+  });
+
+  it("does not treat a missing native preimage as proof that the file was created", async () =>
+  {
+    const workspacePath = path.join(tmpWorkspace, "native-delete");
+    await fs.mkdir(workspacePath);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "native-delete") };
+    const workspaceId = computeWorkspaceId(workspacePath);
+    for (const staged of [true, false])
+    {
+      const relPath = staged ? "known.txt" : "unknown.txt";
+      const file = path.join(workspacePath, relPath);
+      const args = { workspaceId, relPath, conversationId: "native", env };
+      await fs.writeFile(file, "hand edit\nremove\n");
+      if (staged) await stageNativeEditSnapshot({ toolCallId: relPath, filePaths: [file], env });
+      await fs.writeFile(file, "hand edit\n");
+      await recordNativePostEdit({ ...args, workspacePath, toolCallId: relPath, toolName: "edit_file", targetPaths: [file] });
+      const diff = (await getFileDiff({ ...args, mode: "conversation" }))!;
+      assert.equal(diff.created, false);
+      assert.equal(Boolean(diff.revertBlocked), !staged);
+      assert.equal((await revertTrackedFile({ ...args, expectedVersion: diff.version })).ok, staged);
+      assert.equal(await fs.readFile(file, "utf8"), staged ? "hand edit\nremove\n" : "hand edit\n");
+    }
+  });
+
+  it("skips changed previews, keeps their notes, and cleans only resolved paths in a mixed batch", async () =>
+  {
+    const cwd = path.join(tmpWorkspace, "accept-some");
+    await fs.mkdir(cwd);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "some") };
+    const workspaceId = computeWorkspaceId(cwd);
+    const conversationId = "some";
+    const scope = { workspaceId, conversationId, env };
+    const relPaths = ["one.ts", "two.ts", "three.ts", "four.ts", "five.ts"];
+    const writes = await Promise.all(relPaths.map(async (relPath) =>
+    {
+      const absPath = path.join(cwd, relPath);
+      const newBuffer = Buffer.from("edited\n");
+      await fs.writeFile(absPath, newBuffer);
+      return {
+        relPath, absPath, created: false, existed: true, originalMode: null, originalBuffer: Buffer.from("base\n"),
+        newBuffer, hunkCount: 1, lineDelta: 0,
+      };
+    }));
+    const batch = await recordApplyEditsBatch({ workspacePath: cwd, conversationId, writes, summary: "batch", env });
+    const versions: Record<string, string> = {};
+    for (const relPath of relPaths)
+    {
+      const diff = (await getFileDiff({ ...scope, relPath }))!;
+      versions[relPath] = diff.version;
+      await upsertReviewComment({ ...scope, relPath, side: "file", line: null, body: relPath });
+    }
+    await fs.writeFile(writes[1]!.absPath, "hand edit\n");
+    const server = createAgyFastServer({ env });
+    const response = await server.handleMessage({
+      jsonrpc: "2.0", id: 10, method: "tools/call",
+      params: { name: "review_accept", arguments: { workspaceId, conversationId, relPaths, versions } },
+    });
+    const { structuredContent: result } = response!.result as {
+      structuredContent: { acceptedCount: number; skipped: Array<{ relPath: string }> };
+    };
+    assert.equal(result.acceptedCount, 4);
+    assert.deepEqual(result.skipped.map((f) => f.relPath), ["two.ts"]);
+    await clearWorkspaceHistory({ workspaceId, onlyResolved: true, env });
+    const view = (await getWorkspaceStateView(workspaceId, env))!;
+    assert.deepEqual(view.conversations[0]!.files.map((f) => f.relPath), ["two.ts"]);
+    assert.equal(view.comments.filter((c) => c.archived === "accepted").length, 4);
+    const pending = view.comments.find((c) => !c.archived)!;
+    assert.equal(pending.relPath, "two.ts");
+    assert.equal(pending.batchId, batch.batchId);
+    const snapshot = await getFileDiff({ ...scope, mode: "conversation", relPath: "two.ts", commentId: pending.id });
+    assert.equal(snapshot?.isLiveLatest, false);
+    assert.equal(snapshot?.hunks[0]?.lines.at(-1)?.content, "edited");
+    assert.equal((await getFileDiff({ ...scope, mode: "conversation", relPath: "two.ts" }))?.comments.length, 0);
+    await deleteReviewComment({ workspaceId, commentIds: [pending.id], archiveSent: true, env });
+    const sent = await getWorkspaceStateView(workspaceId, env);
+    assert.equal(sent?.comments.find((c) => c.id === pending.id)?.archived, "sent");
+    assert.equal(sent?.conversations[0]?.files[0]?.commentCount, 0);
+  });
+
+  it("reverts only the selected block including its original line endings and associated notes", async () =>
+  {
+    const cwd = path.join(tmpWorkspace, "mixed-eol");
+    await fs.mkdir(cwd);
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: path.join(tmpStoreDir, "mixed-eol") };
+    const relPath = "mixed.ts";
+    const absPath = path.join(cwd, relPath);
+    const original = "\uFEFFone\r\n2\n3\r\n4\n5\n6\n7\n8\n9\r\nten\n11\n12\n13\n14\n15\n16\n17\nend";
+    const edited = original.replace("one", "ONE\nextra").replace("ten", "TEN") + "\r\nmore";
+    await fs.writeFile(absPath, edited);
+    const { workspaceId, conversationId } = await recordApplyEditsBatch({
+      workspacePath: cwd, conversationId: "mixed", summary: "edit", env, writes: [{
+        relPath, absPath, created: false, existed: true, originalMode: null,
+        originalBuffer: Buffer.from(original), newBuffer: Buffer.from(edited), hunkCount: 3, lineDelta: 2,
+      }],
+    });
+    const scope = { workspaceId, relPath, conversationId, env, mode: "conversation" as const };
+    for (const line of [1, 11, 20])
+    {
+      await upsertReviewComment({ ...scope, side: "new", line, body: "fix " + line });
+    }
+    const diff = (await getFileDiff(scope))!;
+    assert.equal(diff.hunks.length, 3);
+    const result = await revertTrackedHunk({
+      ...scope, hunkIndex: 0, expectedHeader: diff.hunks[0]!.header, expectedVersion: diff.version,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(await fs.readFile(absPath, "utf8"), original.replace("ten", "TEN") + "\r\nmore");
+    const view = (await getWorkspaceStateView(workspaceId, env))!;
+    assert.deepEqual(view.comments.map((c) => c.archived), ["reverted", undefined, undefined]);
+    const remaining = (await getFileDiff(scope))!;
+    await revertTrackedHunk({
+      ...scope, hunkIndex: 0, expectedHeader: remaining.hunks[0]!.header, expectedVersion: remaining.version,
+    });
+    const second = (await getWorkspaceStateView(workspaceId, env))!;
+    assert.deepEqual(second.comments.map((c) => c.archived), ["reverted", "reverted", undefined]);
+    assert.equal(second.comments[1]!.line, 11, "the original anchor is immutable");
+    // Follow-up work can still be undone after a partial revert. The original notes
+    // should keep pointing at their first snapshot.
+    await finishReviewTurn(conversationId, undefined, env);
+    const partial = await fs.readFile(absPath, "utf8");
+    const followUp = partial.replace("ten", "again");
+    await fs.writeFile(absPath, followUp);
+    const follow = await recordApplyEditsBatch({
+      workspacePath: cwd, conversationId, summary: "follow", env, writes: [{
+        relPath, absPath, created: false, existed: true, originalMode: null,
+        originalBuffer: Buffer.from(partial), newBuffer: Buffer.from(followUp), hunkCount: 1, lineDelta: 0,
+      }],
+    });
+    const latest = { ...scope, turnId: follow.batchId };
+    const current = (await getFileDiff(latest))!;
+    assert.equal((await revertTrackedFile({ ...latest, expectedVersion: current.version })).ok, true);
+    assert.equal(await fs.readFile(absPath, "utf8"), partial);
+    const last = (await getFileDiff(scope))!;
+    assert.equal(last.revertBlocked, undefined);
+    await revertTrackedHunk({
+      ...scope, hunkIndex: 0, expectedHeader: last.hunks[0]!.header, expectedVersion: last.version,
+    });
+    assert.equal(await fs.readFile(absPath, "utf8"), original);
+    assert.equal((await getFileDiff(scope))?.status, "reverted");
+    await clearWorkspaceHistory({ workspaceId, onlyResolved: true, env });
+    const archived = (await getWorkspaceStateView(workspaceId, env))!;
+    assert.equal(archived.comments.filter((c) => c.archived === "reverted").length, 3);
+    const snapshot = await getFileDiff({ ...scope, commentId: archived.comments[1]!.id });
+    assert.equal(snapshot?.hunks.length, 3);
+    assert.equal(snapshot?.isLiveLatest, false);
+    const stored = path.join(env.AGY_FAST_REVIEW_DIR, "workspaces", workspaceId);
+    const afterPath = path.join(stored, "blobs", archived.comments[1]!.afterBlob + ".bin");
+    await fs.utimes(afterPath, 0, 0);
+    await pruneStorageIfNeeded(env.AGY_FAST_REVIEW_DIR, 1);
+    assert.equal(await getFileDiff({ ...scope, commentId: archived.comments[1]!.id }), null);
+    assert.equal((await getWorkspaceStateView(workspaceId, env))?.comments[1]!.body, "fix 11");
+  });
+
+  it("retains pending paths after both history limits and recovers older stores without a batch", async () =>
+  {
+    const workspacePath = path.join(tmpWorkspace, "history-limit");
+    await fs.mkdir(workspacePath);
+    const store = path.join(tmpStoreDir, "history-limit");
+    const env = { ...testEnv, AGY_FAST_REVIEW_DIR: store };
+    const write = async (relPath: string) =>
+    {
+      const absPath = path.join(workspacePath, relPath);
+      await fs.writeFile(absPath, "after\n");
+      return recordApplyEditsBatch({
+        workspacePath, conversationId: "long", summary: "edit", env,
+        writes: [{ relPath, absPath, existed: true, originalMode: null, created: false, hunkCount: 1,
+          originalBuffer: Buffer.from("before\n"), newBuffer: Buffer.from("after\n"), lineDelta: 0 }],
+      });
+    };
+    const { workspaceId, batchId } = await write("first.ts");
+    const file = path.join(store, "workspaces", workspaceId, "state.json");
+    const stored = async () => JSON.parse(await fs.readFile(file, "utf8")) as WorkspaceReviewState;
+    // Fill the history with unrelated, closed batches without performing 200 fsyncs.
+    const initial = await stored();
+    for (let i = 1; i < 200; i++)
+    {
+      initial.batches.push({ ...initial.batches[0]!, batchId: "older-" + i, files: [] });
+    }
+    await fs.writeFile(file, JSON.stringify(initial));
+    await write("last.ts");
+    const live = async () => (await getWorkspaceStateView(workspaceId, env))!.conversations
+      .flatMap((c) => c.files.filter((f) => f.isLiveLatest).map((f) => f.relPath)).sort();
+    assert.deepEqual(await live(), ["first.ts", "last.ts"]);
+    await pruneStorageIfNeeded(store, 1);
+    assert.deepEqual(await live(), ["first.ts", "last.ts"]);
+    const trimmed = await stored();
+    trimmed.batches = trimmed.batches.filter((b) => b.batchId !== batchId);
+    await fs.writeFile(file, JSON.stringify(trimmed));
+    assert.deepEqual(await live(), ["first.ts", "last.ts"]);
+    const recovered = (await getWorkspaceStateView(workspaceId, env))!.conversations
+      .find((c) => c.files.some((f) => f.relPath === "first.ts"))!;
+    const preview = await getFileDiff({
+      workspaceId, conversationId: recovered.conversationId, relPath: "first.ts", mode: "conversation", env,
+    });
+    assert.ok(preview?.revertBlocked);
   });
 
   it("computes accurate Myers diff hunks", () =>
@@ -181,6 +481,7 @@ describe("agy-fast Review MCP App & Store", () =>
       relPath: "alpha.ts",
       hunkIndex: 1,
       expectedHeader: cumDiff.hunks[1]!.header,
+      expectedVersion: cumDiff.version,
       contextLines: 1,
       env: testEnv,
     });
@@ -226,32 +527,27 @@ describe("agy-fast Review MCP App & Store", () =>
     const acc = await acceptTrackedFiles({
       workspaceId,
       relPaths: ["alpha.ts"],
+      versions: { "alpha.ts": (await getFileDiff({ workspaceId, relPath: "alpha.ts", env: testEnv }))!.version },
       env: testEnv,
     });
     assert.equal(acc.acceptedCount, 1);
 
     // External modification conflict protection on beta.ts
     const betaPath = path.join(tmpWorkspace, "beta.ts");
+    const beta = await getFileDiff({ workspaceId, relPath: "beta.ts", env: testEnv });
     await fs.writeFile(betaPath, "export const BETA = 999;\n", "utf8");
 
     const blockedRevert = await revertTrackedFile({
       workspaceId,
       relPath: "beta.ts",
-      force: false,
+      expectedVersion: beta!.version,
       env: testEnv,
     });
     assert.equal(blockedRevert.ok, false);
     assert.equal(blockedRevert.conflict, true);
 
-    // Force revert deletes newly created beta.ts
-    const forcedRevert = await revertTrackedFile({
-      workspaceId,
-      relPath: "beta.ts",
-      force: true,
-      env: testEnv,
-    });
-    assert.equal(forcedRevert.ok, true);
-    await assert.rejects(() => fs.stat(betaPath));
+    // A stale preview must never delete the user's changes.
+    assert.equal(await fs.readFile(betaPath, "utf8"), "export const BETA = 999;\n");
   });
 
   it("serves MCP App resources, tool metadata, empty entrypoint launch, and app-only tools", async () =>
@@ -486,7 +782,7 @@ describe("agy-fast Review MCP App & Store", () =>
     }
   });
 
-  it("unifies native edit_file/write_file with apply_edits via PostToolUse-only hook (no PreToolUse required)", async () =>
+  it("matches native snapshots to their post events alongside apply_edits", async () =>
   {
     const mixWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mix-ws-"));
     const mixStore = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-mix-store-"));
@@ -520,7 +816,19 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(r1.isError, false);
       const workspaceId = String(r1.structuredContent?.workspaceId);
 
-      // 2) Native edit_file modifies shared.ts (B: 1 -> 2) — PostToolUse only (uses prior lastAfterBlob)
+      const pre = (id: string, name: string, target: string) =>
+      {
+        const result = spawnSync(process.execPath, [hookScript], {
+          input: JSON.stringify({
+            hookEventName: "PreToolUse", conversationId: convId, cwd: mixWs,
+            toolCall: { id, name, args: { Path: target } },
+          }),
+          encoding: "utf8", env: mixEnv,
+        });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), "{}");
+      };
+      pre("native_edit_1", "edit_file", sharedPath);
       await fs.writeFile(sharedPath, "export const A = 2;\nexport const B = 2;\n", "utf8");
       const post1 = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
@@ -545,7 +853,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(post1.status, 0, post1.stderr);
       assert.equal(post1.stdout.trim(), "{}");
 
-      // 3) Native write_file creates native-only.ts — PostToolUse only
+      pre("native_write_2", "write_file", nativeOnlyPath);
       await fs.writeFile(nativeOnlyPath, "export const NATIVE = true;\n", "utf8");
       const post2 = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
@@ -566,7 +874,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(post2.status, 0, post2.stderr);
       assert.equal(post2.stdout.trim(), "{}");
 
-      // 4) Native edit_file on an untracked non-git file recovers pre-edit baseline via reverse Target/Replacement
+      pre("native_edit_3", "edit_file", untrackedEditPath);
       await fs.writeFile(untrackedEditPath, "export const FLAG = true;\n", "utf8");
       const post3 = spawnSync(process.execPath, [hookScript], {
         input: JSON.stringify({
@@ -608,7 +916,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(untrackedEntry.source, "native");
       assert.equal(untrackedEntry.created, false);
 
-      // Verify reversed baseline diff on untracked-edit.ts shows FLAG: false -> true
+      // Verify captured baseline diff on untracked-edit.ts shows FLAG: false -> true
       const untrackedDiff = await getFileDiff({
         workspaceId,
         relPath: "untracked-edit.ts",
@@ -650,11 +958,13 @@ describe("agy-fast Review MCP App & Store", () =>
     const transcriptPath = path.join(cwd, "transcript.jsonl");
     const handlers = JSON.parse(await fs.readFile("hooks.json", "utf8"))["agy-fast-review-bind"];
     const post = handlers.PostToolUse[0].hooks[0].command;
+    const pre = handlers.PreToolUse[0].hooks[0].command;
+    assert.doesNotMatch(handlers.PreToolUse[0].matcher, /apply_edits/);
     const finish = handlers.Stop[0].command;
     assert.match(finish, /^node -e ".*review-hook\.mjs.*"$/);
     const hook = (event: Record<string, unknown>) =>
     {
-      const command = event.hookEventName === "Stop" ? finish : post;
+      const command = event.hookEventName === "Stop" ? finish : event.hookEventName === "PreToolUse" ? pre : post;
       const result = spawnSync(process.execPath, ["-e", command.slice('node -e "'.length, -1)], {
         input: JSON.stringify({ cwd, conversationId, transcriptPath, ...event }),
         encoding: "utf8",
@@ -690,6 +1000,7 @@ describe("agy-fast Review MCP App & Store", () =>
     await stop("版本要改到 2 吗？");
 
     const shared = path.join(cwd, "shared.ts");
+    hook({ hookEventName: "PreToolUse", toolCall: { id: "answer", name: "edit_file", args: { Path: shared } } });
     await fs.writeFile(shared, "version = 2\n");
     const native = hook({
       hookEventName: "PostToolUse", lastUserInput: "对，继续",
@@ -751,18 +1062,21 @@ describe("agy-fast Review MCP App & Store", () =>
     const oldOnly = await getFileDiff({ ...old, relPath: "only-first.ts" });
     assert.deepEqual(oldOnly?.hunks[0]?.lines.map((l) => l.content), ["first"]);
     assert.ok(turns[1]!.files.every((f) => !f.isLiveLatest));
-    assert.equal((await revertTrackedFile({ ...old, force: true })).ok, false);
+    assert.equal((await revertTrackedFile({ ...old, expectedVersion: oldDiff?.version })).ok, false);
     assert.equal((await revertTrackedHunk({ ...old, hunkIndex: 0 })).ok, false);
     assert.equal((await setFileReviewed({ ...old, reviewed: true })).ok, false);
-    assert.equal((await acceptTrackedFiles(old)).acceptedCount, 0);
+    assert.equal((await acceptTrackedFiles({ ...old, relPaths: [old.relPath], versions: { [old.relPath]: oldDiff!.version } })).acceptedCount, 0);
     assert.equal(await getFileDiff({ ...current, relPath: "only-first.ts" }), null);
     const diff = await getFileDiff(current);
     assert.equal(diff?.created, false);
     assert.deepEqual(diff?.hunks[0]?.lines.map((l) => l.content), ["version = 2", "version = 3"]);
-    assert.equal((await revertTrackedFile(current)).ok, true);
+    assert.equal((await revertTrackedFile({ ...current, expectedVersion: diff!.version })).ok, true);
     assert.equal(await fs.readFile(shared, "utf8"), "version = 2\n");
     assert.equal((await getFileDiff(current))?.status, "reverted");
-    assert.equal((await revertTrackedHunk({ ...current, relPath: "other.ts", hunkIndex: 0 })).ok, true);
+    const other = (await getFileDiff({ ...current, relPath: "other.ts" }))!;
+    assert.equal((await revertTrackedHunk({
+      ...current, relPath: "other.ts", hunkIndex: 0, expectedHeader: other.hunks[0]!.header, expectedVersion: other.version,
+    })).ok, true);
     assert.equal(await fs.readFile(path.join(cwd, "other.ts"), "utf8"), "other = 1\n");
     const cumulative = await getFileDiff({ workspaceId, relPath: "shared.ts", env });
     assert.equal(cumulative?.status, "pending");
@@ -1056,6 +1370,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(r1.structuredContent?.workspaceId, rootWsId);
 
       // Native edit on another external file in the same session.
+      await stageNativeEditSnapshot({ toolCallId: "native_ext_1", filePaths: [extNativeFile], env: extEnv });
       await fs.writeFile(extNativeFile, "int flag = 1;\n", "utf8");
       const hookScript = path.resolve(process.cwd(), "dist", "review-hook.mjs");
       const hookRun = spawnSync(process.execPath, [hookScript], {
@@ -1106,6 +1421,7 @@ describe("agy-fast Review MCP App & Store", () =>
         relPath: fastEntry.relPath,
         hunkIndex: 1,
         expectedHeader: extDiff.hunks[1]!.header,
+        expectedVersion: extDiff.version,
         conversationId: convId,
         turnId: turn.turnId,
         contextLines: 1,
@@ -1135,7 +1451,9 @@ describe("agy-fast Review MCP App & Store", () =>
         env: extEnv,
       });
       assert.equal(revMark.reviewed, true);
+      const extScope = { workspaceId: rootWsId, conversationId: convId, turnId: turn.turnId, env: extEnv };
       const accepted = await acceptTrackedFiles({
+        versions: { [fastEntry.relPath]: (await getFileDiff({ ...extScope, relPath: fastEntry.relPath }))!.version },
         workspaceId: rootWsId,
         relPaths: [fastEntry.relPath],
         conversationId: convId,
@@ -1144,27 +1462,19 @@ describe("agy-fast Review MCP App & Store", () =>
       });
       assert.equal(accepted.acceptedCount, 1);
 
+      const external = (await getFileDiff({ ...extScope, relPath: nativeEntry.relPath, mode: "conversation" }))!;
       await fs.writeFile(extNativeFile, "int flag = 999;\n", "utf8");
       const conflictRev = await revertTrackedFile({
         workspaceId: rootWsId,
         relPath: nativeEntry.relPath,
-        force: false,
+        expectedVersion: external.version,
         conversationId: convId,
         turnId: turn.turnId,
         env: extEnv,
       });
       assert.equal(conflictRev.conflict, true);
 
-      const forcedRev = await revertTrackedFile({
-        workspaceId: rootWsId,
-        relPath: nativeEntry.relPath,
-        force: true,
-        conversationId: convId,
-        turnId: turn.turnId,
-        env: extEnv,
-      });
-      assert.equal(forcedRev.ok, true);
-      assert.equal(await fs.readFile(extNativeFile, "utf8"), "int flag = 0;\n");
+      assert.equal(await fs.readFile(extNativeFile, "utf8"), "int flag = 999;\n");
     }
     finally
     {
@@ -1351,7 +1661,7 @@ describe("agy-fast Review MCP App & Store", () =>
       assert.equal(workspaces.length, 1);
       assert.equal(workspaces[0]!.workspaceId, rootId);
       assert.equal(workspaces[0]!.batchCount, 3);
-      assert.equal(workspaces[0]!.commentCount, 1);
+      assert.equal(workspaces[0]!.commentCount, 0, "unowned legacy comments are excluded from pending counts");
 
       const view = await getWorkspaceStateView(rootId, migEnv);
       assert.equal(view?.conversations.length, 1);
@@ -1360,6 +1670,9 @@ describe("agy-fast Review MCP App & Store", () =>
         view!.conversations[0]!.turns[0]!.files.map((f) => f.relPath).sort(),
         ["Game.uproject", "Plugins/NvCloth/Source/Build.cs", "Plugins/NvCloth/Source/Private/Cloth.cpp"],
       );
+      assert.equal(view!.comments.length, 1);
+      assert.equal(view!.comments[0]!.archived, "legacy");
+      assert.equal(view!.comments[0]!.snippet, "void Tick() {}");
       assert.equal(view!.comments[0]!.relPath, "Plugins/NvCloth/Source/Private/Cloth.cpp");
 
       // Legacy batchId from child2 still resolves to the consolidated parent turn.

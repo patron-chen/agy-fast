@@ -277,7 +277,10 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ### 2. `apply_edits` — 原子多处/跨文件编辑 + 内联校验
 - **本轮修改摘要** — Antigravity 回复末尾的文件列表默认折叠。点击 **N files changed** 展开或收起，点击文件名打开原文件。无需展开即可点击 **Review** 直达 agy-fast 审阅侧栏。每个文件只列一次，增删行数只统计本轮修改。例如本轮只改了一个文件，删除 5 行并新增 7 行，摘要和文件行都会显示 `+7 -5`。所有文件都有准确行数时才显示合计。
 - **按轮次审阅** — 点击回复末尾的 **Review** 会打开并固定该轮的全部修改，包括中途回复、追问和用户补充前后的多批编辑。直接打开侧栏或点击未携带批次 ID 的旧链接时，默认显示最近有修改的一轮。选择「修改轮次」可回看各轮或「整个会话」。同一文件先从 A 改到 B，下一轮再改到 C，两轮分别显示 A → B 和 B → C。第二轮的「Revert 本轮」只将该文件恢复到 B。
-- **轮次边界** — 宿主发出空闲的 `Stop` 事件时结束本轮。仍在等待回答的 `ask_question` 或以问号结尾且未附 Review 摘要的回复会保留本轮。旧记录按本地对话日志中的请求和完成回复推断，缺少日志时保留原分组。历史轮次显示只读快照。要处理早期仍待审的文件，可切换到「整个会话」或「累计总 Diff」。
+- **轮次边界** — 宿主发出空闲的 `Stop` 事件时结束本轮。仍在等待回答的 `ask_question` 或以问号结尾且未附 Review 摘要的回复会保留本轮。旧记录按本地对话日志中的请求和完成回复推断，缺少日志时保留原分组。历史轮次显示只读快照。要处理早期仍待审的文件，可切换到「整个会话」。
+- **Accept** — 先预览所选文件的全部待审修改，包括早期轮次和其他会话的修改。确认后以预览版本为新基线。批量接受时，预览后发生变化的文件会单独列出并保留待审状态。
+- **Revert** — 只撤销所选范围内最近连续的修改。遇到已接受的版本、其他来源插入的修改或缺失的快照就停止。预览后文件有变化时需重新审阅。撤销单个差异块会保留其他行的换行符。
+- **批注与历史** — 列表、复制和发送跟随当前轮次或会话。发送成功或关联修改处理完毕后，批注自动归档，可回看原始快照或手动删除。清理旧批次时保留待审文件入口。
 - **审阅更新** — 切回标签页时，Review 会检查已追踪的修改。手动选定的历史轮次和同一份 Diff 的滚动位置会保留。若在插件外修改了文件，可点击**刷新**重新读取。
 - **单次最多 50 个文件**：默认全内存预校验后原子写入（任意失配或重叠均不改动磁盘）；大批量可传 `bestEffort: true` 按文件原子提交成功项，并对失败项自动返回最相近代码行与行号漂移提示，便于精准重试。
 - **工作区写边界与属性保留**：默认强制写入路径与 `verify.cwd` 位于当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接逃逸及 `.git` 元数据；确需跨工作区写入可显式设 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`）；无损保留 CRLF/混合换行符、UTF-8 BOM、文件权限与工作区内软链接；支持 `startLine`/`endLine`（全局唯一匹配且偏移 `≤50` 行时自动纠偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 与可选 `+-2` 行紧凑差异输出 `diff: true`。
@@ -379,7 +382,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **防 Tag 劫持、`SHA256SUMS.txt` 校验与 SLSA 构建溯源（`v0.3.4+`）**：后台更新检查默认 **`notify` 仅提醒**（`auto` 需显式开启，`off` 可完全关闭联网检查）并展示目标 commit SHA 与 GitHub compare diff 链接；更新器剥离 annotated tag（`^{}`）并持久化 `knownTagCommits` 硬拦截同版本 tag 劫持/force re-tag（含 `--force`），克隆后 fail-closed 核验 `HEAD` 并使用恒定时间 `timingSafeEqual` 校验 Release `SHA256SUMS.txt` 摘要（跨平台强制 LF 检出，支持 `AGY_FAST_REQUIRE_CHECKSUMS=1` 强制模式）；CI/Release 工作流将全部 Action 锁定为 40 位 commit SHA 并自动发布 SLSA 构建溯源证明（`actions/attest-build-provenance`）。
 - **最小权限纯只读与项目级隔离**：随时可通过 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）将 MCP 服务收敛为纯只读工具集，或用 `--project` 仅在指定仓库启用。
 - **不篡改安全与程序文件**：不修改客户端程序文件，不绕过、不禁用任何内置安全评估机制或认证流程。
-- **零每步阻塞钩子与失败放行启动**：不注册 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 钩子；`SessionStart` 遇到不可读目录或异常输入时返回 `{}` 并正常退出，绝不阻断会话启动。
+- **审阅钩子** — `PreToolUse` 为支持的原生写入保存本地写前快照，`PostToolUse` 记录修改，`Stop` 标记轮次边界。缺少匹配快照时禁用该次写入的撤销。这些钩子不作权限决定。
 - **本地优先、零运行期依赖与 2 分钟独立自查**：全部 MCP 工具与基准测试均在本地离线执行，零代码或日志上传且零运行期 `dependencies`；预构建 `dist/*.mjs` 不混淆且可由 `src/` 逐字节复现。完整 2 分钟独立审计指南见 [`SECURITY.md`](SECURITY.md)（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt` 与 `gh attestation verify`）。
 
 ## 常见问题

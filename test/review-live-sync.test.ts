@@ -4,9 +4,9 @@ import { it } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
-async function mountSidecar(search = "")
+async function mountSidecar(search = "", mcp = false)
 {
-  const html = await readFile("sidecars/review/review-sidecar.html", "utf8");
+  const html = await readFile(mcp ? "dist/review-app.html" : "sidecars/review/review-sidecar.html", "utf8");
   const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)?.[1];
   assert.ok(script);
 
@@ -25,6 +25,9 @@ async function mountSidecar(search = "")
     conversationId: "untracked", workspaceId: null,
   };
   const calls: string[] = [];
+  const requests: Array<{ method: string; args: Record<string, unknown> }> = [];
+  const comments: Record<string, unknown>[] = [];
+  const clipboard: string[] = [];
   const requestedTurns: Array<string | undefined> = [];
   const frames: string[] = [];
   type Handler = (event?: { target: { id: string; value: string } }) => void;
@@ -42,16 +45,79 @@ async function mountSidecar(search = "")
       scroll = { scrollTop: 0, scrollLeft: 0 };
     },
   };
+  const rpc = (method: string, args: Record<string, unknown>) =>
+  {
+    calls.push(method);
+    requests.push({ method, args });
+    if (method === "review_get_diff") requestedTurns.push(args.turnId as string | undefined);
+    const replies: Record<string, unknown> = {
+      review_list_workspaces: { workspaces },
+      review_get_state: { state: { ...ws, files: [file], conversations, batches: [], comments } },
+      review_comment_delete: { ok: true },
+      review_accept: { ok: true, acceptedCount: 0, accepted: [], skipped: [{ relPath: file.relPath, reason: "预览已过期" }] },
+      review_get_diff: { diff: {
+        ...args, ...file, isLiveLatest: !args.commentId && args.turnId !== "older-1", hunks: [], comments: [],
+        version: args.mode + "-revision", otherSources: args.mode === "cumulative",
+      } },
+    };
+    if (method === "review_comment_delete" && args.archiveSent)
+    {
+      for (const comment of comments)
+      {
+        if ((args.commentIds as unknown[]).includes(comment.id)) comment.archived = "sent";
+      }
+    }
+    return structuredClone(replies[method]);
+  };
+
+  // Use the MCP App's postMessage transport without contacting a real host.
+  const messages: { method: string; text: string }[] = [];
+  const simulate = { rejectMessage: true };
+  type Request = {
+    id?: number; method: string;
+    params: { name: string; arguments: Record<string, unknown>; protocolVersion: string; content: { text: string }[] };
+  };
+  const parent = {
+    postMessage({ id, method, params }: Request)
+    {
+      if (id === undefined) return;
+      let result: unknown;
+      if (method === "ui/initialize")
+      {
+        result = {
+          protocolVersion: params.protocolVersion, hostInfo: { name: "test", version: "1" },
+          hostCapabilities: { message: {}, updateModelContext: {} }, hostContext: {},
+        };
+      }
+      else if (method === "tools/call")
+      {
+        result = { content: [], structuredContent: rpc(params.name, params.arguments) };
+      }
+      else
+      {
+        messages.push({ method, text: params.content[0]!.text });
+        result = { isError: method === "ui/message" && simulate.rejectMessage };
+      }
+      const receive = events.get("message") as ((event: unknown) => void);
+      queueMicrotask(() => receive({ source: parent, data: { jsonrpc: "2.0", id, result } }));
+    },
+  };
   const host = {
-    __AGY_REVIEW_MODE__: "sidecar",
+    parent,
+    __AGY_REVIEW_MODE__: mcp ? undefined : "sidecar",
     __ANTIGRAVITY_SIDECAR_SEARCH__: search,
     addEventListener: listen,
     setInterval: (fn: () => void) => listen("poll", fn),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
   };
   runInNewContext(script, {
-    URL, URLSearchParams, TextEncoder, TextDecoder,
+    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, structuredClone,
+    setTimeout: host.setTimeout, clearTimeout: host.clearTimeout, requestAnimationFrame: () => 1,
+    ResizeObserver: class { observe() {} disconnect() {} },
     location: { search: "?auto_open=false" },
     window: host,
+    navigator: { clipboard: { writeText: async (value: string) => clipboard.push(value) } },
     document: {
       addEventListener: listen,
       getElementById: (id: string) =>
@@ -72,25 +138,119 @@ async function mountSidecar(search = "")
         return { ok: true, json: async () => turnId ? { conversationId: "older", workspaceId: "ws", turnId } : context };
       }
       const { method, args } = JSON.parse(init!.body);
-      calls.push(method);
-      if (method === "review_get_diff") requestedTurns.push(args.turnId);
-      const replies: Record<string, unknown> = {
-        review_list_workspaces: { workspaces },
-        review_get_state: { state: { ...ws, files: [file], conversations, batches: [], comments: [] } },
-        review_get_diff: { diff: { ...args, ...file, isLiveLatest: args.turnId !== "older-1", hunks: [], comments: [] } },
-      };
-      return { ok: true, json: async () => structuredClone(replies[method]) };
+      return { ok: true, json: async () => rpc(method, args) };
     },
   }, { displayErrors: false });
   await setImmediate();
   return {
     ws, workspaces, workspaceSelect, conversations, context, calls, requestedTurns, frames, events, host, turn,
+    requests, comments, clipboard, messages, simulate,
+    async click(action: string, id = "")
+    {
+      const target = { closest: () => ({ getAttribute: (attr: string) => attr === "data-id" ? id : action }) };
+      events.get("click")!({ target: { ...target, id: "", value: "" } });
+      await setImmediate();
+    },
     get scroll()
     {
       return scroll;
     },
   };
 }
+
+it("archives only a successful MCP send and keeps attachment and failed sends pending", async () =>
+{
+  const panel = await mountSidecar("", true);
+  assert.ok(panel.calls.includes("review_get_state"), panel.frames.at(-1)?.slice(0, 950));
+  for (const conversationId of ["latest", "older"])
+  {
+    panel.comments.push({
+      id: conversationId, body: conversationId + " feedback", conversationId, turnId: conversationId + "-2",
+      relPath: "D:/ext/Engine.cpp", side: "file", afterBlob: "saved",
+    });
+  }
+  await panel.click("refresh");
+  await panel.click("attach-comments");
+  await panel.click("send-comments");
+  assert.deepEqual(panel.messages.map((m) => m.method), ["ui/update-model-context", "ui/message"]);
+  assert.equal(panel.calls.includes("review_comment_delete"), false);
+  assert.match(panel.frames.at(-1)!, /待发批注 \(1\)/);
+  panel.simulate.rejectMessage = false;
+  await panel.click("send-comments");
+  for (const m of panel.messages)
+  {
+    assert.match(m.text, /latest feedback/);
+    assert.doesNotMatch(m.text, /older feedback/);
+  }
+  const archived = panel.requests.find((r) => r.method === "review_comment_delete")!.args;
+  assert.equal(archived.archiveSent, true);
+  assert.deepEqual(Array.from(archived.commentIds as string[]), ["latest"]);
+  assert.match(panel.frames.at(-1)!, /待发批注 \(0\)/);
+  await panel.click("toggle-history");
+  await panel.click("jump-comment", "latest");
+  assert.equal(panel.requests.at(-1)!.args.commentId, "latest");
+  assert.match(panel.frames.at(-1)!, /返回审阅/);
+});
+
+it("previews pending content before Accept, keeps scope on cancel and shows skipped files", async () =>
+{
+  const panel = await mountSidecar();
+  await panel.click("accept-scope");
+  assert.equal(panel.calls.includes("review_accept"), false);
+  assert.match(panel.frames.at(-1)!, /包含其他会话的修改/);
+  await panel.click("cancel-accept");
+  assert.equal(panel.calls.includes("review_accept"), false);
+  await panel.click("accept-active");
+  await panel.click("confirm-accept");
+  const args = panel.requests.find((req) => req.method === "review_accept")!.args;
+  assert.deepEqual(args.versions, { "D:/ext/Engine.cpp": "cumulative-revision" });
+  assert.equal(args.turnId, "latest-2");
+  assert.match(panel.frames.at(-1)!, /跳过 1 个.*预览已过期/);
+});
+
+it("limits comments and export to the selected turn or conversation and keeps archived notes out", async () =>
+{
+  const panel = await mountSidecar();
+  for (const [conversationId, turnId, count] of [
+    ["latest", "latest-1", 3], ["latest", "latest-2", 2], ["older", "older-2", 4],
+  ] as const)
+  {
+    for (let i = 0; i < count; i++)
+    {
+      const id = turnId + "-" + i;
+      panel.comments.push({ id, body: id, conversationId, turnId, relPath: "D:/ext/Engine.cpp", side: "file" });
+    }
+  }
+  panel.comments.push({
+    id: "legacy", archived: "legacy", body: "old unscoped", relPath: "D:/ext/Engine.cpp", side: "file",
+  });
+  panel.comments.push({
+    id: "history", conversationId: "latest", turnId: "latest-2", archived: "sent",
+    body: "already sent", relPath: "D:/ext/Engine.cpp", side: "file",
+  });
+  await panel.click("refresh");
+  assert.match(panel.frames.at(-1)!, /待发批注 \(2\)/);
+  await panel.click("copy-comments");
+  assert.match(panel.clipboard[0]!, /latest-2-1/);
+  assert.doesNotMatch(panel.clipboard[0]!, /latest-1|older-|already sent/);
+  await panel.click("toggle-history");
+  assert.match(panel.frames.at(-1)!, /already sent/);
+  assert.doesNotMatch(panel.frames.at(-1)!, /old unscoped/);
+  await panel.click("toggle-detached");
+  assert.match(panel.frames.at(-1)!, /old unscoped/);
+  assert.doesNotMatch(panel.frames.at(-1)!, /already sent/);
+  await panel.click("toggle-detached");
+  panel.events.get("change")!({ target: { id: "turn-select", value: "all" } });
+  await setImmediate();
+  assert.match(panel.frames.at(-1)!, /待发批注 \(5\)/);
+  await panel.click("copy-comments");
+  assert.match(panel.clipboard[1]!, /latest-1-2/);
+  assert.doesNotMatch(panel.clipboard[1]!, /older-|already sent/);
+  await panel.click("clear-comments");
+  const args = panel.requests.find((req) => req.method === "review_comment_delete")!.args;
+  assert.equal((args.commentIds as string[]).length, 5);
+  assert.equal(args.clearAll, undefined);
+});
 
 it("opens a reply's whole turn and follows a different link in an already open Sidecar", async () =>
 {

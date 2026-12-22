@@ -2,7 +2,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { McpStdioServer, McpToolResult } from "../protocol/mcp.js";
 import {
+  acceptArgs,
   acceptTrackedFiles,
+  commentSelection,
   clearWorkspaceHistory,
   computeWorkspaceId,
   deleteReviewComment,
@@ -211,6 +213,7 @@ export function registerReviewApp(
           relPath: { type: "string" },
           mode: { type: "string", enum: ["conversation", "cumulative", "batch"] },
           batchId: { type: "string" },
+          commentId: { type: "string" },
           ...REVIEW_SCOPE,
           contextLines: { type: "integer" },
         },
@@ -238,6 +241,7 @@ export function registerReviewApp(
         workspaceId,
         relPath,
         mode,
+        commentId: typeof args.commentId === "string" ? args.commentId : undefined,
         ...(batchId ? { batchId } : {}),
         ...reviewScopeFromArgs(args),
         contextLines,
@@ -250,16 +254,16 @@ export function registerReviewApp(
   server.registerTool(
     {
       name: "review_revert_file",
-      description: "Revert a tracked file back to its pre-edit baseline.",
+      description: "Revert the previewed continuous edits to a tracked file.",
       inputSchema: {
         type: "object",
         properties: {
           workspaceId: { type: "string" },
           relPath: { type: "string" },
-          force: { type: "boolean" },
+          expectedVersion: { type: "string" },
           ...REVIEW_SCOPE,
         },
-        required: ["workspaceId", "relPath"],
+        required: ["workspaceId", "relPath", "expectedVersion"],
       },
       _meta: APP_ONLY_META,
     },
@@ -267,8 +271,8 @@ export function registerReviewApp(
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
       const relPath = typeof args.relPath === "string" ? args.relPath : "";
-      const force = Boolean(args.force);
-      const res = await revertTrackedFile({ workspaceId, relPath, force, ...reviewScopeFromArgs(args), env });
+      const expectedVersion = String(args.expectedVersion ?? "");
+      const res = await revertTrackedFile({ workspaceId, relPath, expectedVersion, ...reviewScopeFromArgs(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );
@@ -284,10 +288,11 @@ export function registerReviewApp(
           relPath: { type: "string" },
           hunkIndex: { type: "integer" },
           expectedHeader: { type: "string" },
+          expectedVersion: { type: "string" },
           ...REVIEW_SCOPE,
           contextLines: { type: "integer" },
         },
-        required: ["workspaceId", "relPath", "hunkIndex"],
+        required: ["workspaceId", "relPath", "hunkIndex", "expectedHeader", "expectedVersion"],
       },
       _meta: APP_ONLY_META,
     },
@@ -303,6 +308,7 @@ export function registerReviewApp(
         workspaceId,
         relPath,
         hunkIndex,
+        expectedVersion: String(args.expectedVersion ?? ""),
         ...(expectedHeader ? { expectedHeader } : {}),
         ...reviewScopeFromArgs(args),
         contextLines,
@@ -346,20 +352,18 @@ export function registerReviewApp(
         type: "object",
         properties: {
           workspaceId: { type: "string" },
+          versions: { type: "object", additionalProperties: { type: "string" } },
           relPaths: { type: "array", items: { type: "string" } },
           ...REVIEW_SCOPE,
         },
-        required: ["workspaceId"],
+        required: ["workspaceId", "versions"],
       },
       _meta: APP_ONLY_META,
     },
     async (args) =>
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
-      const relPaths = Array.isArray(args.relPaths)
-        ? args.relPaths.filter((p): p is string => typeof p === "string")
-        : undefined;
-      const res = await acceptTrackedFiles({ workspaceId, relPaths, ...reviewScopeFromArgs(args), env });
+      const res = await acceptTrackedFiles({ workspaceId, ...acceptArgs(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );
@@ -378,6 +382,8 @@ export function registerReviewApp(
           line: { type: "integer" },
           endLine: { type: "integer" },
           snippet: { type: "string" },
+          ...REVIEW_SCOPE,
+          expectedVersion: { type: "string" },
           body: { type: "string" },
         },
         required: ["workspaceId", "relPath", "side", "body"],
@@ -397,6 +403,8 @@ export function registerReviewApp(
       const id = typeof args.id === "string" ? args.id : undefined;
       const res = await upsertReviewComment({
         workspaceId,
+        ...reviewScopeFromArgs(args),
+        expectedVersion: String(args.expectedVersion ?? ""),
         ...(id ? { id } : {}),
         relPath,
         side,
@@ -413,13 +421,14 @@ export function registerReviewApp(
   server.registerTool(
     {
       name: "review_comment_delete",
-      description: "Delete one review comment or clear all comments for a workspace.",
+      description: "Delete selected review comments or archive the successfully sent IDs.",
       inputSchema: {
         type: "object",
         properties: {
           workspaceId: { type: "string" },
           commentId: { type: "string" },
-          clearAll: { type: "boolean" },
+          commentIds: { type: "array", items: { type: "string" } },
+          archiveSent: { type: "boolean" },
         },
         required: ["workspaceId"],
       },
@@ -428,14 +437,7 @@ export function registerReviewApp(
     async (args) =>
     {
       const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId : "";
-      const commentId = typeof args.commentId === "string" ? args.commentId : undefined;
-      const clearAll = Boolean(args.clearAll);
-      const res = await deleteReviewComment({
-        workspaceId,
-        ...(commentId ? { commentId } : {}),
-        clearAll,
-        env,
-      });
+      const res = await deleteReviewComment({ workspaceId, ...commentSelection(args), env });
       return jsonAppResult(res as unknown as Record<string, unknown>);
     },
   );
